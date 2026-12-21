@@ -7,8 +7,8 @@ classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
 yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
-device: GPU
-min_confidence: 0.8
+device: CPU # 哨兵机现场版本使用CPU推理
+min_confidence: 0.7 # 降低阈值以提升远距离目标召回
 use_traditional: true
 
 #####-----ROI-----#####
@@ -32,13 +32,15 @@ max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
 
 #####-----tracker参数-----#####
-min_detect_count: 5
+min_detect_count: 1 # 弱目标首帧即可建航迹，后续由确认机制抑制误切换
 max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
 #####-----aimer参数-----#####
 yaw_offset: 0 # degree，自瞄 Yaw 基准偏置
 pitch_offset: 6.5 # degree 2
+# 附件视频测得残余弹着下偏约30mm；t_camera2gimbal已含约96mm镜头高度，不能重复叠加完整85mm
+muzzle_drop_residual_m: 0.030 # m
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
@@ -57,6 +59,9 @@ first_tolerance: 3 # 近距离射击容差，degree
 second_tolerance: 2 # 远距离射击容差，degree
 judge_distance: 2 #距离判断阈值
 auto_fire: true # 是否由自瞄控制射击
+# 真实云台姿态进入约±0.8°并连续稳定0.12s后才请求拨弹，避免规划超前造成空射
+auto_fire_gimbal_tolerance: 0.8 # degree
+auto_fire_hold_time: 0.12 # s
 
 camera_name: "hikrobot"
 exposure_ms: 2.5
@@ -93,10 +98,14 @@ pitch_kd: 0
 fire_thresh: 0.0035
 
 max_yaw_acc: 50
+# 999 rad/s相当于放开速度约束，仅保留为求解器硬边界
+max_yaw_vel: 999
 Q_yaw: [9e6, 0]
 R_yaw: [1]
 
 max_pitch_acc: 100
+# 俯仰轴同样放开速度约束，避免影响原有快速响应
+max_pitch_vel: 999
 Q_pitch: [9e6, 0]
 R_pitch: [1]
 

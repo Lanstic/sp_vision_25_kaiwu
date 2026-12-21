@@ -1,6 +1,7 @@
 #ifndef TOOLS__THREAD_SAFE_QUEUE_HPP
 #define TOOLS__THREAD_SAFE_QUEUE_HPP
 
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <iostream>
@@ -62,6 +63,20 @@ public:
     return std::move(value);
   }
 
+  // 超时版本：队列为空时最多等待 timeout，超时返回 false
+  template <typename Rep, typename Period>
+  bool pop(T & value, const std::chrono::duration<Rep, Period> & timeout)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    if (!not_empty_condition_.wait_for(lock, timeout, [this] { return !queue_.empty(); }))
+      return false;
+
+    value = std::move(queue_.front());
+    queue_.pop();
+    return true;
+  }
+
   T front()
   {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -69,6 +84,19 @@ public:
     not_empty_condition_.wait(lock, [this] { return !queue_.empty(); });
 
     return queue_.front();
+  }
+
+  // 超时版本：队列为空时最多等待 timeout，超时返回 false
+  template <typename Rep, typename Period>
+  bool front(T & value, const std::chrono::duration<Rep, Period> & timeout)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    if (!not_empty_condition_.wait_for(lock, timeout, [this] { return !queue_.empty(); }))
+      return false;
+
+    value = queue_.front();
+    return true;
   }
 
   void back(T & value)

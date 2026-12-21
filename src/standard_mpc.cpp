@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cmath>
 #include <opencv2/opencv.hpp>
 #include <thread>
 
@@ -21,6 +22,7 @@
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
 #include "tools/recorder.hpp"
+#include "tools/yaml.hpp"
 
 const std::string keys =
   "{help h usage ? | | 输出命令行参数说明}"
@@ -49,6 +51,15 @@ int main(int argc, char * argv[])
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
+  auto config = tools::load(config_path);
+  const double auto_fire_gimbal_tolerance =
+    (config["auto_fire_gimbal_tolerance"]
+       ? config["auto_fire_gimbal_tolerance"].as<double>()
+       : 0.8) /
+    57.3;
+  const double auto_fire_hold_time =
+    config["auto_fire_hold_time"] ? config["auto_fire_hold_time"].as<double>() : 0.12;
+
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
 
@@ -70,20 +81,57 @@ int main(int argc, char * argv[])
   auto plan_thread = std::thread([&]() {
     auto t0 = std::chrono::steady_clock::now();
     uint16_t last_bullet_count = 0;
+    bool fire_wait_active = false;
+    std::chrono::steady_clock::time_point fire_wait_start;
+    bool fire_target_valid = false;
+    auto_aim::ArmorName fire_target_name = auto_aim::ArmorName::not_armor;
+    auto_aim::ArmorType fire_target_type = auto_aim::ArmorType::small;
 
     while (!quit) {
       if (!target_queue.empty() && mode == io::GimbalMode::AUTO_AIM) {
         auto target = target_queue.front();
         auto gs = gimbal.state();
         auto plan = planner.plan(target, gs.bullet_speed);
+        auto now = std::chrono::steady_clock::now();
+        bool target_changed = false;
+        if (target.has_value()) {
+          target_changed =
+            !fire_target_valid || target->name != fire_target_name ||
+            target->armor_type != fire_target_type;
+          fire_target_valid = true;
+          fire_target_name = target->name;
+          fire_target_type = target->armor_type;
+        } else {
+          fire_target_valid = false;
+        }
+        const bool fire_candidate = plan.control && plan.fire && target.has_value();
+        const double yaw_error = std::abs(tools::limit_rad(gs.yaw - plan.target_yaw));
+        const double pitch_error = std::abs(gs.pitch - plan.target_pitch);
+        const bool physically_aligned =
+          fire_candidate && yaw_error <= auto_fire_gimbal_tolerance &&
+          pitch_error <= auto_fire_gimbal_tolerance;
+        if (target_changed) fire_wait_active = false;
+        if (physically_aligned) {
+          if (!fire_wait_active) {
+            fire_wait_active = true;
+            fire_wait_start = now;
+          }
+          plan.fire = tools::delta_time(now, fire_wait_start) >= auto_fire_hold_time;
+        } else {
+          fire_wait_active = false;
+          plan.fire = false;
+        }
 
         gimbal.send(
           plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
-          plan.pitch_acc);
+          plan.pitch_acc, plan.fric_on);
 
         std::this_thread::sleep_for(10ms);
-      } else
+      } else {
+        fire_wait_active = false;
+        fire_target_valid = false;
         std::this_thread::sleep_for(200ms);
+      }
     }
   });
 

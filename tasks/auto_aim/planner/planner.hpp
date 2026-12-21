@@ -28,6 +28,8 @@ struct Plan
   float pitch;
   float pitch_vel;
   float pitch_acc;
+  // 自瞄跟踪目标时请求下位机开启摩擦轮，搜索或丢失目标时保持关闭
+  bool fric_on;
 };
 
 class Planner
@@ -42,7 +44,9 @@ public:
 private:
   double yaw_offset_;
   double pitch_offset_;
+  double muzzle_drop_residual_;
   double fire_thresh_;
+  bool auto_fire_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
   double prediction_linear_deadband_;
   double prediction_linear_full_speed_;

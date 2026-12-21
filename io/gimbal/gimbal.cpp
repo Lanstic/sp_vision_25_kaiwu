@@ -159,7 +159,7 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 {
   if (protocol_5a_) {
     send_5a(
-      VisionToGimbal.mode != 0, false, VisionToGimbal.yaw, VisionToGimbal.pitch);
+      VisionToGimbal.mode != 0, false, false, VisionToGimbal.yaw, VisionToGimbal.pitch);
     return;
   }
 
@@ -182,10 +182,10 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 
 void Gimbal::send(
   bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-  float pitch_acc)
+  float pitch_acc, bool fric_on)
 {
   if (protocol_5a_) {
-    send_5a(control, fire, yaw, pitch);
+    send_5a(control, fire, fric_on, yaw, pitch);
     return;
   }
 
@@ -206,7 +206,7 @@ void Gimbal::send(
   }
 }
 
-void Gimbal::send_5a(bool control, bool fire, float yaw, float pitch)
+void Gimbal::send_5a(bool control, bool fire, bool fric_on, float yaw, float pitch)
 {
   RobotCommControl frame{};
   frame.header.sof = ROBOT_COMM_SOF;
@@ -238,7 +238,8 @@ void Gimbal::send_5a(bool control, bool fire, float yaw, float pitch)
   }
 
   frame.fire = fire ? 1U : 0U;
-  frame.fric_on = 0U;
+  // 搜索或停止控制时绝不请求摩擦轮；正常跟踪时由规划器显式开启
+  frame.fric_on = (control && fric_on) ? 1U : 0U;
   frame.tracking = 0U;
 
   // CRC8 覆盖帧头前三字节，CRC16 覆盖除末尾校验外的整帧

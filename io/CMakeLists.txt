@@ -13,6 +13,8 @@ add_library(io STATIC
     cboard.cpp
     dm_imu/dm_imu.cpp
     gimbal/gimbal.cpp
+    # 兼容旧版ASCII云台协议序列化
+    gimbal/protocol.cpp
 )
 
 # hikrobot

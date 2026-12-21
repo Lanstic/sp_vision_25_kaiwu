@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.16.3)
 
 project(sp_vision)
 
+enable_testing()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_BUILD_TYPE Release)
 message(STATUS "--------------------CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE}--------------------")
@@ -76,6 +78,17 @@ add_executable(usbcamera_test tests/usbcamera_test.cpp)
 add_executable(handeye_test tests/handeye_test.cpp)
 add_executable(dm_test tests/dm_test.cpp)
 add_executable(minimum_vision_system tests/minimum_vision_system.cpp)
+
+# 注册无硬件依赖的协议与整圈搜索测试
+add_executable(gimbal_protocol_test tests/gimbal_protocol_test.cpp)
+target_sources(gimbal_protocol_test PRIVATE io/gimbal/protocol.cpp)
+target_link_libraries(gimbal_protocol_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+add_test(NAME gimbal_protocol_test COMMAND gimbal_protocol_test)
+
+add_executable(searcher_test tests/searcher_test.cpp)
+target_sources(searcher_test PRIVATE tasks/auto_aim/searcher.cpp)
+target_link_libraries(searcher_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+add_test(NAME searcher_test COMMAND searcher_test)
 
 target_link_libraries(auto_aim_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
 target_link_libraries(auto_buff_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)

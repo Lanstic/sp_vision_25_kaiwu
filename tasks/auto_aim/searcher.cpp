@@ -10,54 +10,29 @@ namespace auto_aim
 namespace
 {
 constexpr double SEARCH_DELAY_S = 0.4;
-constexpr double SEGMENT_DURATION_S = 0.65;
-constexpr double YAW_AMPLITUDE_RAD = 30.0 / 57.3;
-// 世界坐标 pitch 向上为负：搜索时在最后瞄准姿态基础上额外抬头8°
-constexpr double SEARCH_PITCH_RAISE_RAD = 8.0 / 57.3;
-constexpr double PITCH_AMPLITUDE_RAD = 3.0 / 57.3;
-constexpr int SEGMENT_COUNT = 10;
-
-// 从当前位置进入 W，再沿原路径返回，端点速度连续且不会从最右侧突然跳回左侧
-constexpr double YAW_POINTS[SEGMENT_COUNT + 1] = {
-  0.0,
-  -1.0,
-  -0.5,
-  0.0,
-  0.5,
-  1.0,
-  0.5,
-  0.0,
-  -0.5,
-  -1.0,
-  0.0};
-constexpr double PITCH_POINTS[SEGMENT_COUNT + 1] = {
-  0.0,
-  1.0,
-  -1.0,
-  1.0,
-  -1.0,
-  1.0,
-  -1.0,
-  1.0,
-  -1.0,
-  1.0,
-  0.0};
-
-double pitch_offset_for_point(int index)
-{
-  // 首尾保持最后姿态，进入搜索后在抬高8°的基础上上下摆动3°
-  if (index == 0 || index == SEGMENT_COUNT) return 0.0;
-  return -SEARCH_PITCH_RAISE_RAD + PITCH_POINTS[index] * PITCH_AMPLITUDE_RAD;
-}
+constexpr double ENTRY_DURATION_S = 0.6;
+constexpr double REVOLUTION_DURATION_S = 8.0;
+// 世界坐标 pitch 向上为负：先抬头12°，再在全周旋转中完成10°幅值的两次上下摆动
+constexpr double SEARCH_ENTRY_RAISE_RAD = 12.0 / 57.3;
+constexpr double PITCH_SWEEP_RAD = 10.0 / 57.3;
+// 搜索按当前姿态相对抬头，但仍限制在最上仰约37°，避免狭窄行程机械顶限位
+constexpr double SEARCH_PITCH_MOST_UP_RAD = -0.65;
 
 Plan hold_plan(double yaw, double pitch)
 {
   Plan plan{};
   plan.control = true;
   plan.fire = false;
+  plan.fric_on = false;
   plan.target_yaw = plan.yaw = static_cast<float>(tools::limit_rad(yaw));
   plan.target_pitch = plan.pitch = static_cast<float>(pitch);
   return plan;
+}
+
+double smoothstep(double value)
+{
+  const double clamped = std::clamp(value, 0.0, 1.0);
+  return clamped * clamped * (3.0 - 2.0 * clamped);
 }
 }  // namespace
 
@@ -65,14 +40,10 @@ void Searcher::observe_target(const Plan & plan, std::chrono::steady_clock::time
 {
   if (!plan.control) return;
 
-  had_target_ = true;
   searching_ = false;
   has_missing_since_ = true;
   missing_since_ = now;
-  last_yaw_ = plan.yaw;
-  last_pitch_ = plan.pitch;
   base_yaw_ = plan.yaw;
-  base_pitch_ = plan.pitch;
 }
 
 Plan Searcher::search(
@@ -85,36 +56,50 @@ Plan Searcher::search(
 
   const double missing_time = tools::delta_time(now, missing_since_);
   if (!searching_ && missing_time < SEARCH_DELAY_S) {
-    if (had_target_) return hold_plan(last_yaw_, last_pitch_);
     return hold_plan(current_yaw, current_pitch);
   }
 
   if (!searching_) {
     searching_ = true;
     search_start_ = now;
-    if (!had_target_) {
-      base_yaw_ = current_yaw;
-      base_pitch_ = current_pitch;
-    }
+    // 每次搜索都从实测姿态起步，避免目标丢失前规划值与实际云台存在差值时出现跳变
+    base_yaw_ = current_yaw;
+    search_pitch_start_ = current_pitch;
+    search_pitch_high_ = std::clamp(
+      current_pitch - SEARCH_ENTRY_RAISE_RAD, SEARCH_PITCH_MOST_UP_RAD, 1.2);
   }
 
   const double elapsed = tools::delta_time(now, search_start_);
-  const int segment = static_cast<int>(elapsed / SEGMENT_DURATION_S) % SEGMENT_COUNT;
-  const double u = std::fmod(elapsed, SEGMENT_DURATION_S) / SEGMENT_DURATION_S;
-  const double smooth = u * u * (3.0 - 2.0 * u);
+  double search_yaw = base_yaw_;
+  double search_pitch = search_pitch_start_;
 
-  const double yaw_start = YAW_POINTS[segment] * YAW_AMPLITUDE_RAD;
-  const double yaw_end = YAW_POINTS[segment + 1] * YAW_AMPLITUDE_RAD;
-  const double pitch_start = pitch_offset_for_point(segment);
-  const double pitch_end = pitch_offset_for_point(segment + 1);
+  if (elapsed < ENTRY_DURATION_S) {
+    // 先保持 yaw 不动，平滑抬头到 W 的起始高位
+    const double entry_ratio = smoothstep(elapsed / ENTRY_DURATION_S);
+    search_pitch =
+      search_pitch_start_ + entry_ratio * (search_pitch_high_ - search_pitch_start_);
+  } else {
+    const double rotate_elapsed = elapsed - ENTRY_DURATION_S;
+    const double revolutions = std::floor(rotate_elapsed / REVOLUTION_DURATION_S);
+    const double phase = std::fmod(rotate_elapsed, REVOLUTION_DURATION_S) /
+                         REVOLUTION_DURATION_S;
+
+    // 余弦整周轨迹让每圈首尾角速度连续；最大角速度约1.23 rad/s，低于下位机3 rad/s限速
+    const double yaw_progress = 0.5 * (1.0 - std::cos(CV_PI * phase));
+    search_yaw = base_yaw_ + 2.0 * CV_PI * (revolutions + yaw_progress);
+
+    // 一圈内完成“高-低-高-低-高”两次上下摆动，形成完整 W 型扫描
+    const double pitch_progress = 0.5 * (1.0 - std::cos(4.0 * CV_PI * phase));
+    search_pitch = search_pitch_high_ + PITCH_SWEEP_RAD * pitch_progress;
+  }
 
   Plan plan{};
   plan.control = true;
   plan.fire = false;
-  plan.target_yaw = plan.yaw =
-    static_cast<float>(tools::limit_rad(base_yaw_ + yaw_start + smooth * (yaw_end - yaw_start)));
-  plan.target_pitch = plan.pitch = static_cast<float>(
-    std::clamp(base_pitch_ + pitch_start + smooth * (pitch_end - pitch_start), -1.2, 1.2));
+  plan.fric_on = false;
+  plan.target_yaw = plan.yaw = static_cast<float>(tools::limit_rad(search_yaw));
+  plan.target_pitch = plan.pitch =
+    static_cast<float>(std::clamp(search_pitch, -1.2, 1.2));
   return plan;
 }
 }  // namespace auto_aim

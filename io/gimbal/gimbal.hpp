@@ -77,7 +77,7 @@ public:
 
   void send(
     bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-    float pitch_acc);
+    float pitch_acc, bool fric_on = false);
 
   void send(io::VisionToGimbal VisionToGimbal);
 
@@ -102,7 +102,7 @@ private:
   float bullet_speed_default_ = 22.0f;
 
   bool read(uint8_t * buffer, size_t size);
-  void send_5a(bool control, bool fire, float yaw, float pitch);
+  void send_5a(bool control, bool fire, bool fric_on, float yaw, float pitch);
   void read_thread();
   void reconnect();
 };

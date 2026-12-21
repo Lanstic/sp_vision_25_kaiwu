@@ -35,6 +35,8 @@ private:
 
   ov::Core core_;
   ov::CompiledModel compiled_model_;
+  // 检测帧间复用，减少OpenVINO请求创建的固定开销
+  ov::InferRequest infer_request_;
 
   cv::Rect roi_;
   cv::Point2f offset_;

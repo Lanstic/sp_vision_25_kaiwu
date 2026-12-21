@@ -16,7 +16,11 @@ Planner::Planner(const std::string & config_path)
   auto yaml = tools::load(config_path);
   yaw_offset_ = tools::read<double>(yaml, "yaw_offset") / 57.3;
   pitch_offset_ = tools::read<double>(yaml, "pitch_offset") / 57.3;
+  // 只补偿现有t_camera2gimbal未包含的残余枪口下偏，避免再次叠加完整0.085m高度差
+  muzzle_drop_residual_ =
+    yaml["muzzle_drop_residual_m"] ? yaml["muzzle_drop_residual_m"].as<double>() : 0.0;
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
+  auto_fire_ = yaml["auto_fire"] ? yaml["auto_fire"].as<bool>() : false;
   decision_speed_ = tools::read<double>(yaml, "decision_speed");
   high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
   low_speed_delay_time_ = tools::read<double>(yaml, "low_speed_delay_time");
@@ -117,10 +121,13 @@ Plan Planner::plan(Target target, double bullet_speed)
 
   auto shoot_offset_ = 2;
   plan.fire =
+    auto_fire_ &&
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
         pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  // 仅在持续跟踪目标时预转摩擦轮；实际拨弹还需姿态收敛与下位机安全条件同时满足
+  plan.fric_on = auto_fire_;
 
   // MPC 速度未通过 0x5A 下发，限制位置修正量，避免求解器尖峰造成目标预判过度
   constexpr float MAX_MPC_CORRECTION = 0.2F / 57.3F;
@@ -158,6 +165,9 @@ void Planner::setup_yaw_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
   auto max_yaw_acc = tools::read<double>(yaml, "max_yaw_acc");
+  // 其他车型配置没有速度约束字段时沿用高速上限，避免破坏旧配置加载
+  auto max_yaw_vel =
+    yaml["max_yaw_vel"] ? yaml["max_yaw_vel"].as<double>() : 999.0;
   auto Q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
   auto R_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
 
@@ -170,6 +180,10 @@ void Planner::setup_yaw_solver(const std::string & config_path)
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
+
+  // 把规划速度限制在配置范围内，防止尖峰速度让云台输出超前
+  x_min.row(1).setConstant(-max_yaw_vel);
+  x_max.row(1).setConstant(max_yaw_vel);
   Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_yaw_acc);
   Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_yaw_acc);
   tiny_set_bound_constraints(yaw_solver_, x_min, x_max, u_min, u_max);
@@ -181,6 +195,9 @@ void Planner::setup_pitch_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
   auto max_pitch_acc = tools::read<double>(yaml, "max_pitch_acc");
+  // 其他车型配置没有速度约束字段时沿用高速上限，避免破坏旧配置加载
+  auto max_pitch_vel =
+    yaml["max_pitch_vel"] ? yaml["max_pitch_vel"].as<double>() : 999.0;
   auto Q_pitch = tools::read<std::vector<double>>(yaml, "Q_pitch");
   auto R_pitch = tools::read<std::vector<double>>(yaml, "R_pitch");
 
@@ -195,6 +212,10 @@ void Planner::setup_pitch_solver(const std::string & config_path)
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
   Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_pitch_acc);
   Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_pitch_acc);
+  // 俯仰轴同样约束速度状态，避免求解器在目标切换时产生阶跃输出
+  x_min.row(1).setConstant(-max_pitch_vel);
+  x_max.row(1).setConstant(max_pitch_vel);
+
   tiny_set_bound_constraints(pitch_solver_, x_min, x_max, u_min, u_max);
 
   pitch_solver_->settings->max_iter = 10;
@@ -252,7 +273,13 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, int id, double b
   const auto bullet_traj = tools::Trajectory(bullet_speed, distance, xyz.z());
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
-  return {tools::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
+  // 枪口低于镜头时，近距离需要额外抬头；世界系抬头为负，距离过近时限幅避免奇异
+  constexpr double MIN_PARALLAX_DISTANCE = 0.5;
+  const double parallax =
+    std::atan2(muzzle_drop_residual_, std::max(distance, MIN_PARALLAX_DISTANCE));
+  return {
+    tools::limit_rad(azim + yaw_offset_),
+    -bullet_traj.pitch - pitch_offset_ - parallax};
 }
 
 Trajectory Planner::get_trajectory(
