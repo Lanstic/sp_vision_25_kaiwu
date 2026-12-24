@@ -12,7 +12,7 @@ class Searcher
 public:
   // 目标有效时记录最后瞄准姿态，并重置搜索过程
   void observe_target(const Plan & plan, std::chrono::steady_clock::time_point now);
-  // 目标丢失后先保持，并进入绝对上仰带，再完成一圈上下起伏的 W 型搜索
+  // 目标丢失后先保持，进入实测可达俯仰带，再匀速连续完成上下起伏的 W 型搜索
   Plan search(std::chrono::steady_clock::time_point now, double current_yaw, double current_pitch);
 
 private:
