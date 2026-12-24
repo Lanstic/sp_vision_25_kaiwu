@@ -52,8 +52,8 @@ private:
   // 固定Yaw/Pitch安装或经验偏置，内部换算为rad
   double yaw_offset_;
   double pitch_offset_;
-  // 手眼模型之外的残余枪口下偏，单位m；按atan(m/距离)做抬头补偿
-  double muzzle_drop_residual_;
+  // 相机在枪口上方的垂直距离，单位m；按atan(m/距离)抬高相机，使目标落在画面偏下
+  double camera_muzzle_vertical_offset_;
   // MPC内部参考误差阈值，单位rad；不是实测云台误差
   double fire_thresh_;
   // 自主开火总开关，同时控制是否请求预转摩擦轮

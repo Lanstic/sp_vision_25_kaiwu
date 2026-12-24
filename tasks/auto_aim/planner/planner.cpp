@@ -16,9 +16,11 @@ Planner::Planner(const std::string & config_path)
   auto yaml = tools::load(config_path);
   yaw_offset_ = tools::read<double>(yaml, "yaw_offset") / 57.3;
   pitch_offset_ = tools::read<double>(yaml, "pitch_offset") / 57.3;
-  // 只补偿现有t_camera2gimbal未包含的残余枪口下偏，避免再次叠加完整0.085m高度差
-  muzzle_drop_residual_ =
-    yaml["muzzle_drop_residual_m"] ? yaml["muzzle_drop_residual_m"].as<double>() : 0.0;
+  // 相机在发射器上方，必须按距离抬高相机光轴；兼容旧配置键muzzle_drop_residual_m
+  camera_muzzle_vertical_offset_ =
+    yaml["camera_muzzle_vertical_offset_m"]
+      ? yaml["camera_muzzle_vertical_offset_m"].as<double>()
+      : (yaml["muzzle_drop_residual_m"] ? yaml["muzzle_drop_residual_m"].as<double>() : 0.0);
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
   auto_fire_ = yaml["auto_fire"] ? yaml["auto_fire"].as<bool>() : false;
   decision_speed_ = tools::read<double>(yaml, "decision_speed");
@@ -273,10 +275,10 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, int id, double b
   const auto bullet_traj = tools::Trajectory(bullet_speed, distance, xyz.z());
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
-  // 枪口低于镜头时，近距离需要额外抬头；世界系抬头为负，距离过近时限幅避免奇异
+  // 相机在枪口上方时，近距离必须额外抬高光轴，目标会落在画面中心偏下
   constexpr double MIN_PARALLAX_DISTANCE = 0.5;
   const double parallax =
-    std::atan2(muzzle_drop_residual_, std::max(distance, MIN_PARALLAX_DISTANCE));
+    std::atan2(camera_muzzle_vertical_offset_, std::max(distance, MIN_PARALLAX_DISTANCE));
   return {
     tools::limit_rad(azim + yaw_offset_),
     -bullet_traj.pitch - pitch_offset_ - parallax};

@@ -54,14 +54,14 @@ int main()
   CHECK(entry_mid.pitch < 0.30F);
   CHECK(entry_end.pitch < entry_mid.pitch);
 
-  // 整整5s应展开一周，极值为高-低-高-低-高，且全程无开火请求
+  // 整整4s应展开一周，极值为高-低-高-低-高，且全程无开火请求
   auto previous = entry_end;
   double unwrapped_yaw = entry_end.yaw;
   double min_pitch = entry_end.pitch;
   double max_pitch = entry_end.pitch;
   double max_yaw_step = 0.0;
   double pitch_at_quarter = 0.0;
-  for (int i = 1; i <= 500; ++i) {
+  for (int i = 1; i <= 400; ++i) {
     const auto now = entry_end_time + std::chrono::milliseconds(10 * i);
     auto plan = searcher.search(now, 0.0, 0.0);
     const double yaw_step = unwrap_delta(previous.yaw, plan.yaw);
@@ -70,7 +70,7 @@ int main()
     unwrapped_yaw += yaw_step;
     min_pitch = std::min(min_pitch, static_cast<double>(plan.pitch));
     max_pitch = std::max(max_pitch, static_cast<double>(plan.pitch));
-    if (i == 125) pitch_at_quarter = plan.pitch;
+    if (i == 100) pitch_at_quarter = plan.pitch;
     CHECK(!plan.fire);
     CHECK(!plan.fric_on);
     previous = plan;
@@ -82,7 +82,7 @@ int main()
   CHECK(max_pitch - min_pitch > 0.17);
 
   // 连续下一圈保持同一朝向继续转，不发生2pi回跳
-  auto next_cycle = searcher.search(entry_end_time + 5010ms, 0.0, 0.0);
+  auto next_cycle = searcher.search(entry_end_time + 4010ms, 0.0, 0.0);
   const double boundary_step = unwrap_delta(previous.yaw, next_cycle.yaw);
   CHECK(boundary_step >= -1e-4 && boundary_step < 0.02);
   CHECK(next_cycle.control && !next_cycle.fire && !next_cycle.fric_on);

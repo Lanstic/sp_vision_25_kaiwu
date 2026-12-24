@@ -126,7 +126,7 @@ Searcher当前行为：
 
 - 丢失目标后先保持当前实测姿态0.4 s。
 - 接着0.6 s把pitch送回实测机械可达区间（约+0.10~+0.16 rad高位），yaw不动；不再向会顶到上仰限位的负角持续加压。
-- 再用5 s匀速完成一整圈单调yaw；pitch在约12°带宽内完成“高-低-高-低-高”两次W型起伏，圈间不减速停顿。
+- 再用4 s匀速完成一整圈单调yaw；pitch在约16°带宽内完成“高-低-高-低-高”两次W型起伏，圈间不减速停顿。
 - 搜索从启动时实测姿态开始，不沿用旧规划角。
 - 搜索全程 `fire=false, fric_on=false`，出现有效目标立即退出。
 
@@ -188,7 +188,7 @@ Searcher当前行为：
 |---|---:|---|
 | `yaw_offset` | degree | 全局左右零偏；增大使目标整体向一个方向移动，不修动态形状 |
 | `pitch_offset` | degree | 固定俯仰偏置；过大近远距会产生相反误差 |
-| `muzzle_drop_residual_m` | m | 只补手眼模型外残余下偏，补偿角约 `atan(m/d)`；1 m影响大、5 m影响小 |
+| `camera_muzzle_vertical_offset_m` | m | 相机在发射器上方约0.085 m；按`atan(0.085/d)`抬枪，使目标落在画面中心偏下；1 m影响最大、远距递减 |
 | `comming_angle/leaving_angle` | degree | 仅旧 `Aimer` 使用；当前Planner不读取 |
 | `decision_speed` | rad/s | 只决定高低速延迟档；不是最大转速。当前7，所以4 rad/s会走低速档 |
 | `high_speed_delay_time` | s | 高速档额外提前预测；增大会更超前、易过冲 |
@@ -303,7 +303,7 @@ MPC不应对单次现象直接大幅改Q/R。先确认检测、EKF `w`、端到�
 |---|---|---|
 | 静止目标持续漂 | `prediction_*`、EKF发散、`target_z/vz` | 直接改yaw/pitch大偏置 |
 | 逆时针预测过冲 | `fire_thresh`、MPC修正、飞行时间、`w` | 把 `pitch_offset` 大幅加大 |
-| 近靶偏低 | `muzzle_drop_residual_m`、`pitch_offset` | 只改固定角度而忽略距离 |
+| 近靶偏低 | `camera_muzzle_vertical_offset_m`、`pitch_offset` | 只改固定角度而忽略距离 |
 | 远/近靶误差方向相反 | 视差补偿和相机外参 | 用一个固定偏移覆盖所有距离 |
 | 目标丢失后原地停 | `max_temp_lost_count`、搜索状态、`fire=false` | 没有确认就增加底盘动作 |
 | 4 rad/s跟不上 | 下位机USB限速、总延迟、换板、飞行时间 | 只提高 `max_yaw_acc` |

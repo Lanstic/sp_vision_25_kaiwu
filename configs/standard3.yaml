@@ -67,9 +67,8 @@ outpost_max_temp_lost_count: 75 # 前哨站允许短时丢失的帧数
 yaw_offset: 0 # degree，全局Yaw零偏
 # 固定Pitch偏置，单位degree；只修固定俯仰偏差，不能代替随距离变化的视差补偿。
 pitch_offset: 6.5 # degree，固定Pitch偏置
-# 现有t_camera2gimbal之外仍残余的枪口下偏，单位m；补偿角约atan(m/水平距离)。
-# 附件视频实测平均下偏约30mm；t_camera2gimbal.z已含约96mm，禁止再次叠加完整85mm。
-muzzle_drop_residual_m: 0.030
+# 相机圆心在发射器圆心上方约85mm；按atan(0.085/水平距离)抬高光轴，使目标落在画面偏下。
+camera_muzzle_vertical_offset_m: 0.085 # m
 
 # 以下 comming/leaving 仅旧Aimer使用，当前auto_aim_debug_mpc的Planner不读取。
 comming_angle: 55 # degree，仅旧Aimer迎面换板角
