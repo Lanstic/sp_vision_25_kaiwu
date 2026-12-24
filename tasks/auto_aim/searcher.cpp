@@ -13,7 +13,7 @@ constexpr double SEARCH_DELAY_S = 0.4;
 constexpr double REVOLUTION_DURATION_S = 4.0;
 // 以搜索起点实测pitch为中心做标准正弦摆动，避免绝对方向/限位假设导致整段贴边
 constexpr double PITCH_SINE_PERIOD_S = 2.0;
-constexpr double PITCH_SINE_AMPLITUDE_RAD = 12.0 / 57.3;
+constexpr double PITCH_SINE_AMPLITUDE_RAD = 18.0 / 57.3;
 
 Plan hold_plan(double yaw, double pitch)
 {
