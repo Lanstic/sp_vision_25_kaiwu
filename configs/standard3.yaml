@@ -1,5 +1,5 @@
 # 哨兵主配置（auto_aim_debug_mpc / standard_mpc）
-# 参数职责、修改影响和 4 rad/s 目标改造路线见 docs/项目说明_模块职责与参数.md。
+# 参数职责、修改影响和 4 rad/s 目标改造路线见 docs/sentry_autoaim_modules_and_parameters.md。
 # 调参原则：一次只改一组参数，先静止靶再运动靶，并保留可回滚旧值。
 
 #####-----阵营与检测器-----#####

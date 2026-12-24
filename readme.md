@@ -1,6 +1,6 @@
 # 同济大学SuperPower战队25赛季自瞄算法开源
 
-> **哨兵分支协作入口**：模块职责、参数含义、修改影响、自主开火边界与4 rad/s动态目标路线，请先阅读 [项目说明_模块职责与参数.md](docs/项目说明_模块职责与参数.md)。
+> **哨兵分支协作入口**：模块职责、参数含义、修改影响、自主开火边界与4 rad/s动态目标路线，请先阅读 [sentry_autoaim_modules_and_parameters.md](docs/sentry_autoaim_modules_and_parameters.md)。
 
 ## 本项目亮点
 - 无ROS依赖*，新同学无需学习ROS相关知识就能上手自瞄。
