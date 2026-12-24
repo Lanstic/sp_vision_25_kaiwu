@@ -40,29 +40,24 @@ int main()
   CHECK(std::abs(hold.yaw + 0.10F) < 1e-5F);
   CHECK(std::abs(hold.pitch - 0.14F) < 1e-5F);
 
-  // 0.4s后先只抬到可达高位，yaw保持搜索起点不动
-  const auto entry_start = start + 400ms;
-  auto entry_start_plan = searcher.search(entry_start, -0.10, 0.30);
-  CHECK(entry_start_plan.control);
-  CHECK(std::abs(entry_start_plan.yaw + 0.10F) < 1e-5F);
-  auto entry_mid = searcher.search(entry_start + 300ms, 42.0, 42.0);
-  const auto entry_end_time = entry_start + 600ms;
-  auto entry_end = searcher.search(entry_end_time, 42.0, 42.0);
-  CHECK(!entry_mid.fire);
-  CHECK(!entry_mid.fric_on);
-  CHECK(std::abs(entry_mid.yaw + 0.10F) < 1e-5F);
-  CHECK(entry_mid.pitch < 0.30F);
-  CHECK(entry_end.pitch < entry_mid.pitch);
+  // 0.4s后从当前实测姿态开始正弦摆动与匀速整圈，不再依赖绝对俯仰方向假设
+  const auto scan_start = start + 400ms;
+  auto scan_start_plan = searcher.search(scan_start, -0.10, 0.30);
+  CHECK(scan_start_plan.control);
+  CHECK(!scan_start_plan.fire);
+  CHECK(!scan_start_plan.fric_on);
+  CHECK(std::abs(scan_start_plan.yaw + 0.10F) < 1e-5F);
+  CHECK(std::abs(scan_start_plan.pitch - 0.30F) < 1e-5F);
 
-  // 整整4s应展开一周，极值为高-低-高-低-高，且全程无开火请求
-  auto previous = entry_end;
-  double unwrapped_yaw = entry_end.yaw;
-  double min_pitch = entry_end.pitch;
-  double max_pitch = entry_end.pitch;
+  // 整整4s展开一周并完成两个2s正弦周期，全程无开火请求
+  auto previous = scan_start_plan;
+  double unwrapped_yaw = scan_start_plan.yaw;
+  double min_pitch = scan_start_plan.pitch;
+  double max_pitch = scan_start_plan.pitch;
   double max_yaw_step = 0.0;
   double pitch_at_quarter = 0.0;
   for (int i = 1; i <= 400; ++i) {
-    const auto now = entry_end_time + std::chrono::milliseconds(10 * i);
+    const auto now = scan_start + std::chrono::milliseconds(10 * i);
     auto plan = searcher.search(now, 0.0, 0.0);
     const double yaw_step = unwrap_delta(previous.yaw, plan.yaw);
     CHECK(yaw_step >= -1e-4);
@@ -70,19 +65,19 @@ int main()
     unwrapped_yaw += yaw_step;
     min_pitch = std::min(min_pitch, static_cast<double>(plan.pitch));
     max_pitch = std::max(max_pitch, static_cast<double>(plan.pitch));
-    if (i == 100) pitch_at_quarter = plan.pitch;
+    if (i == 50) pitch_at_quarter = plan.pitch;
     CHECK(!plan.fire);
     CHECK(!plan.fric_on);
     previous = plan;
   }
 
-  CHECK(std::abs(unwrapped_yaw - entry_end.yaw - 2.0 * CV_PI) < 0.03);
+  CHECK(std::abs(unwrapped_yaw - scan_start_plan.yaw - 2.0 * CV_PI) < 0.03);
   CHECK(max_yaw_step < 0.02);
-  CHECK(pitch_at_quarter > entry_end.pitch + 0.16);
-  CHECK(max_pitch - min_pitch > 0.17);
+  CHECK(pitch_at_quarter > scan_start_plan.pitch + 0.18);
+  CHECK(max_pitch - min_pitch > 0.38);
 
-  // 连续下一圈保持同一朝向继续转，不发生2pi回跳
-  auto next_cycle = searcher.search(entry_end_time + 4010ms, 0.0, 0.0);
+  // 连续下一圈位置与速度连续，不出现2pi跳变或正弦相位跳变
+  auto next_cycle = searcher.search(scan_start + 4010ms, 0.0, 0.0);
   const double boundary_step = unwrap_delta(previous.yaw, next_cycle.yaw);
   CHECK(boundary_step >= -1e-4 && boundary_step < 0.02);
   CHECK(next_cycle.control && !next_cycle.fire && !next_cycle.fric_on);

@@ -10,13 +10,10 @@ namespace auto_aim
 namespace
 {
 constexpr double SEARCH_DELAY_S = 0.4;
-constexpr double ENTRY_DURATION_S = 0.6;
 constexpr double REVOLUTION_DURATION_S = 4.0;
-// 实测gimbal_pitch约0.08rad会顶到上仰机械限位；搜索高位放在略低于该限位的可达区间
-constexpr double SEARCH_PITCH_HIGH_MIN_RAD = 0.10;
-constexpr double SEARCH_PITCH_HIGH_MAX_RAD = 0.16;
-// 高点到低点约16°，在4s一圈内完成两次更快、更明显的上下摆动
-constexpr double PITCH_SWEEP_RAD = 16.0 / 57.3;
+// 以搜索起点实测pitch为中心做标准正弦摆动，避免绝对方向/限位假设导致整段贴边
+constexpr double PITCH_SINE_PERIOD_S = 2.0;
+constexpr double PITCH_SINE_AMPLITUDE_RAD = 12.0 / 57.3;
 
 Plan hold_plan(double yaw, double pitch)
 {
@@ -29,11 +26,6 @@ Plan hold_plan(double yaw, double pitch)
   return plan;
 }
 
-double smoothstep(double value)
-{
-  const double clamped = std::clamp(value, 0.0, 1.0);
-  return clamped * clamped * (3.0 - 2.0 * clamped);
-}
 }  // namespace
 
 void Searcher::observe_target(const Plan & plan, std::chrono::steady_clock::time_point now)
@@ -62,36 +54,20 @@ Plan Searcher::search(
   if (!searching_) {
     searching_ = true;
     search_start_ = now;
-    // 每次搜索都从实测姿态起步，避免目标丢失前规划值与实际云台存在差值时出现跳变
+    // yaw以当前方位为整圈起点，pitch以当前实测高度为对称正弦中心
     base_yaw_ = current_yaw;
-    search_pitch_start_ = current_pitch;
-    // 进入实测可达的俯仰带，避免目标值越过机械限位后云台看似一直贴低
-    search_pitch_high_ = std::clamp(
-      current_pitch, SEARCH_PITCH_HIGH_MIN_RAD, SEARCH_PITCH_HIGH_MAX_RAD);
+    base_pitch_ = current_pitch;
   }
 
   const double elapsed = tools::delta_time(now, search_start_);
-  double search_yaw = base_yaw_;
-  double search_pitch = search_pitch_start_;
+  const double revolutions = std::floor(elapsed / REVOLUTION_DURATION_S);
+  const double phase = std::fmod(elapsed, REVOLUTION_DURATION_S) / REVOLUTION_DURATION_S;
 
-  if (elapsed < ENTRY_DURATION_S) {
-    // 先保持 yaw 不动，平滑抬头到 W 的起始高位
-    const double entry_ratio = smoothstep(elapsed / ENTRY_DURATION_S);
-    search_pitch =
-      search_pitch_start_ + entry_ratio * (search_pitch_high_ - search_pitch_start_);
-  } else {
-    const double rotate_elapsed = elapsed - ENTRY_DURATION_S;
-    const double revolutions = std::floor(rotate_elapsed / REVOLUTION_DURATION_S);
-    const double phase = std::fmod(rotate_elapsed, REVOLUTION_DURATION_S) /
-                         REVOLUTION_DURATION_S;
-
-    // 匀速整周轨迹在圈间保持连续速度，不减速停顿；约1.57 rad/s，低于下位机3 rad/s限速
-    search_yaw = base_yaw_ + 2.0 * CV_PI * (revolutions + phase);
-
-    // 一圈内完成“高-低-高-低-高”两次上下摆动，形成完整 W 型扫描
-    const double pitch_progress = 0.5 * (1.0 - std::cos(4.0 * CV_PI * phase));
-    search_pitch = search_pitch_high_ + PITCH_SWEEP_RAD * pitch_progress;
-  }
+  // yaw匀速连续整圈；pitch使用标准正弦，4s恰好完成两个2s周期且圈间导数连续
+  const double search_yaw = base_yaw_ + 2.0 * CV_PI * (revolutions + phase);
+  const double search_pitch =
+    base_pitch_ + PITCH_SINE_AMPLITUDE_RAD *
+                    std::sin(2.0 * CV_PI * elapsed / PITCH_SINE_PERIOD_S);
 
   Plan plan{};
   plan.control = true;
