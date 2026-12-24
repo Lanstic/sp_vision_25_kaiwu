@@ -55,6 +55,8 @@ enum class GimbalMode
 
 struct GimbalState
 {
+  // 收到下位机第一帧有效姿态遥测后才置true，防止启动时把全0状态当成真实目标姿态下发
+  bool valid = false;
   // 下位机回传的云台绝对角与角速度，角度单位为rad，速度单位为rad/s
   float yaw;
   float yaw_vel;

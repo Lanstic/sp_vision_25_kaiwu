@@ -78,6 +78,13 @@ int main(int argc, char * argv[])
       auto gs = gimbal.state();
       auto now = std::chrono::steady_clock::now();
 
+      // 首帧姿态到达前禁止任何角度控制，避免把默认的0rad当成当前位置导致开机低头
+      if (!gs.valid) {
+        gimbal.send(false, false, 0, 0, 0, 0, 0, 0, false);
+        std::this_thread::sleep_for(10ms);
+        continue;
+      }
+
       bool target_changed = false;
       if (target.has_value()) {
         target_changed =
