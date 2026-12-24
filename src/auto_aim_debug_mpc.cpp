@@ -24,6 +24,8 @@
 
 using namespace std::chrono_literals;
 
+// 当前哨兵自瞄调试主入口：相机主线程负责“检测/解算/跟踪”，独立规划线程负责
+// “预测/MPC/搜索/开火门控/0x5A下发”，两级容量为1的队列始终保留最新状态。
 const std::string keys =
   "{help h usage ? |                        | 输出命令行参数说明}"
   "{@config-path   | configs/sentry.yaml | 位置参数，yaml配置文件路径 }";

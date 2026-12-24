@@ -31,7 +31,9 @@ public:
 
 private:
   Solver & solver_;
+  // 仅保留配置指定阵营的检测结果；颜色不匹配时整类目标都会被过滤
   Color enemy_color_;
+  // 建航迹所需连续帧数、普通目标短时丢失容忍帧数、前哨站单独容忍帧数
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;

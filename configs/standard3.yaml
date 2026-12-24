@@ -1,117 +1,169 @@
-enemy_color: "red"
-# enemy_color: "blue"
+# 哨兵主配置（auto_aim_debug_mpc / standard_mpc）
+# 参数职责、修改影响和 4 rad/s 目标改造路线见 docs/项目说明_模块职责与参数.md。
+# 调参原则：一次只改一组参数，先静止靶再运动靶，并保留可回滚旧值。
 
-#####-----神经网络参数-----#####
+#####-----阵营与检测器-----#####
+# 只保留该颜色装甲板；red=红方，blue=蓝方。改错会直接过滤全部目标。
+enemy_color: "red"
+
+#####-----神经网络与传统检测参数-----#####
+# 检测后端选择：yolov5 / yolov8 / yolo11；当前现场使用yolov5。
 yolo_name: yolov5
+# 装甲板数字/类型分类模型路径，缺失或换错会导致 classify 失败。
 classify_model: assets/tiny_resnet.onnx
-yolo11_model_path: assets/yolo11.xml
-yolov8_model_path: assets/yolov8.xml
-yolov5_model_path: assets/yolov5.xml
-device: CPU # 哨兵机现场版本使用CPU推理
-min_confidence: 0.7 # 降低阈值以提升远距离目标召回
+# 三个检测后端的OpenVINO模型路径；只有被 yolo_name 选中的路径会加载。
+yolo11_model_path: assets/yolo11.xml # yolo_name=yolo11时加载
+yolov8_model_path: assets/yolov8.xml # yolo_name=yolov8时加载
+yolov5_model_path: assets/yolov5.xml # 当前yolov5模型路径
+# OpenVINO设备：CPU=稳定但推理较慢；GPU=更快但受驱动/显存稳定性影响。
+device: CPU
+# 分类/传统检测置信度阈值，范围0~1；调低召回高但误检多，调高则远距小目标易丢。
+# 注意：YOLOv5内部还有固定score_threshold，单独调该项不能任意放松检测框阈值。
+min_confidence: 0.7
+# true=对YOLOv5框内灯条用传统二值化/几何方法再修正角点；光照差时可能引入抖动。
 use_traditional: true
 
-#####-----ROI-----#####
-roi: 
+# 目标优先级模式：1=三/四号最高、一号次之、五号/哨兵再次、二号最低；2为备用策略。
+mode: 1
+
+#####-----ROI（感兴趣区域）-----#####
+# use_roi=false时下面ROI完全不参与推理；true时只裁此区域，速度快但会限制主动搜索视野。
+# 当前相机为720x540，示例height=600超过图像高度，启用前必须改成合法像素范围。
+roi:
   x: 420
   y: 50
   width: 600
   height: 600
-
 use_roi: false
 
 #####-----传统方法参数-----#####
+# 灰度二值化门限（0~255）：调低会引入背景连通域，调高可能截断灯条。
 threshold: 150
-max_angle_error: 45 # degree
-min_lightbar_ratio: 1.5
-max_lightbar_ratio: 20
+# 灯条倾斜最大误差，单位degree；调大更宽容，调小可过滤歪斜灯条。
+max_angle_error: 45 # degree，灯条倾斜误差上限
+# 灯条矩形长宽比允许范围；调窄可减少误检，过窄会漏掉斜视/遮挡灯条。
+min_lightbar_ratio: 1.5 # 灯条长宽比下限
+max_lightbar_ratio: 20 # 灯条长宽比上限
+# 灯条最小长度，单位pixel；远距目标像素少，调大容易漏检，调小误检多。
 min_lightbar_length: 8
-min_armor_ratio: 1
-max_armor_ratio: 5
-max_side_ratio: 1.5
-max_rectangular_error: 25 # degree
+# 两灯条组成装甲板的宽高比范围；过窄会使装甲板正视/斜视覆盖不足。
+min_armor_ratio: 1 # 装甲板宽/灯条长比例下限
+max_armor_ratio: 5 # 装甲板宽/灯条长比例上限
+# 装甲板两侧灯条长度比上限；调大容忍透视差异，过大可能拼接错误灯条。
+max_side_ratio: 1.5 # 左右灯条长度比上限
+# 灯条与装甲板中轴线的最大矩形误差，单位degree；影响传统角点修正的筛选。
+max_rectangular_error: 25 # degree，灯条与板轴夹角误差上限
 
-#####-----tracker参数-----#####
-min_detect_count: 1 # 弱目标首帧即可建航迹，后续由确认机制抑制误切换
-max_temp_lost_count: 15
-outpost_max_temp_lost_count: 75
+#####-----Tracker参数-----#####
+# 建航迹所需连续检测帧数；1=首帧即可建航迹响应快，但更依赖后续候选确认和发散检查。
+min_detect_count: 1
+# 普通目标允许短时丢失的最大帧数；过大会停在旧目标附近，过小会频繁进入搜索。
+max_temp_lost_count: 15 # 普通目标允许短时丢失的帧数
+# 仅前哨站允许更长短时丢失，避免其遮挡/结构检测间歇导致反复重锁。
+outpost_max_temp_lost_count: 75 # 前哨站允许短时丢失的帧数
 
-#####-----aimer参数-----#####
-yaw_offset: 0 # degree，自瞄 Yaw 基准偏置
-pitch_offset: 6.5 # degree 2
-# 附件视频测得残余弹着下偏约30mm；t_camera2gimbal已含约96mm镜头高度，不能重复叠加完整85mm
-muzzle_drop_residual_m: 0.030 # m
-comming_angle: 55 # degree
-leaving_angle: 20 # degree
-decision_speed: 7 # rad/s
-high_speed_delay_time: 0.0 # s
-low_speed_delay_time: 0.0 # s planner use this value
+#####-----瞄准与弹道偏置-----#####
+# 全局Yaw零偏，单位degree；只修固定左右安装/瞄准偏差，不改变动态预测。
+yaw_offset: 0 # degree，全局Yaw零偏
+# 固定Pitch偏置，单位degree；只修固定俯仰偏差，不能代替随距离变化的视差补偿。
+pitch_offset: 6.5 # degree，固定Pitch偏置
+# 现有t_camera2gimbal之外仍残余的枪口下偏，单位m；补偿角约atan(m/水平距离)。
+# 附件视频实测平均下偏约30mm；t_camera2gimbal.z已含约96mm，禁止再次叠加完整85mm。
+muzzle_drop_residual_m: 0.030
+
+# 以下 comming/leaving 仅旧Aimer使用，当前auto_aim_debug_mpc的Planner不读取。
+comming_angle: 55 # degree，仅旧Aimer迎面换板角
+leaving_angle: 20 # degree，仅旧Aimer离面换板角
+# 高速/低速延迟分档阈值，单位rad/s；Planner按abs(w)与该值比较选择预测延迟。
+# 当前为7 rad/s，因此4 rad/s目标仍走low_speed_delay_time；后续4 rad/s测试应重新评估。
+decision_speed: 7
+# 高档/低档预测时间提前量，单位s；增大使瞄准更超前但更易过冲，当前均为0。
+high_speed_delay_time: 0.0
+low_speed_delay_time: 0.0
 
 #####-----预测稳定性参数-----#####
-# 低速阈值以下的 EKF 速度视为测量噪声，避免静止装甲板被长期外推
+# 线性速度在deadband以下衰减为0，在full_speed以上保留100%，中间平滑过渡；单位m/s。
+# deadband增大更稳但会压慢速平移目标；full_speed减小更激进，当前0.05/0.25适合静靶优先。
 prediction_linear_deadband: 0.05
 prediction_linear_full_speed: 0.25
+# 目标旋转角速度的同类阻尼参数，单位rad/s；4 rad/s远高于0.30，因此不会被该阻尼压低。
 prediction_angular_deadband: 0.08
 prediction_angular_full_speed: 0.30
 
-#####-----shooter参数-----#####
-first_tolerance: 3 # 近距离射击容差，degree
-second_tolerance: 2 # 远距离射击容差，degree
-judge_distance: 2 #距离判断阈值
-auto_fire: true # 是否由自瞄控制射击
-# 真实云台姿态进入约±0.8°并连续稳定0.12s后才请求拨弹，避免规划超前造成空射
-auto_fire_gimbal_tolerance: 0.8 # degree
-auto_fire_hold_time: 0.12 # s
+#####-----旧版Shooter参数（当前Planner路径不使用）-----#####
+# first/second_tolerance只在旧Shooter路径使用；distance小于judge_distance用first，否则用second。
+first_tolerance: 3 # degree，仅旧Shooter近距离容差
+second_tolerance: 2 # degree，仅旧Shooter远距离容差
+judge_distance: 2 # m，仅旧Shooter远近判定距离
 
+#####-----自主开火与物理收敛门控-----#####
+# 总开火开关；关闭后Planner不生成开火候选。另需下位机真正消费fire/fric_on才会拨弹。
+auto_fire: true
+# 实测云台与理想命中角的Yaw/Pitch允许误差，单位degree；减小更保守但更难触发。
+auto_fire_gimbal_tolerance: 0.8 # degree，实测云台与理想命中角容差
+# 上述误差连续满足的稳定时间，单位s；增大抗抖动但增加开火延迟。
+auto_fire_hold_time: 0.12 # s，物理收敛需连续保持时间
+
+#####-----相机-----#####
+# 相机驱动选择：hikrobot或mindvision；必须与现场硬件和SDK匹配。
 camera_name: "hikrobot"
+# 曝光时间，单位ms；调大更亮但运动模糊/端到端延迟增加，当前2.5ms用于150FPS。
 exposure_ms: 2.5
+# 海康相机增益；调大画面亮但噪点/灯条过曝增加，调小暗环境可能漏检。
 gain: 16.9
+# USB VID:PID，用于绑定指定相机；多相机时必须确认设备对应关系。
 vid_pid: "2bdf:0001"
 
-#  1  0  0
-#  0  1  0
-#  0  0  1
-R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+#####-----安装与标定-----#####
+# IMU体坐标到云台坐标的安装旋转；默认单位阵，改错会让整个世界预测坐标旋转。
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1] # 行优先9元素安装旋转矩阵
 
-# 720×540 实拍标定内参，重投影误差 0.0621px，与 calibration.yaml 保持一致
+# 720x540相机内参；决定PnP距离/姿态。修改后必须重新标定，不能按经验手调。
 camera_matrix: [889.35414803811602, 0, 363.23913129477671, 0, 897.00131101616387, 252.83544926795125, 0, 0, 1]
+# 径向/切向畸变系数[k1,k2,p1,p2,k3]；与相机内参成对使用。
 distort_coeffs: [-0.080614750415514011, 0.16001542524843859, -0.004526871524926545, 0.0019445340966962904, 0]
 
-# 2026-12-14 手眼标定结果，相机相对理想安装角 yaw0.61 pitch5.19 roll0.24 degree
+# 相机相对云台的旋转/平移；直接进入目标三维坐标和弹道解算。2026-12-14手眼标定结果。
 R_camera2gimbal: [-0.010306855224365696, 0.090407193089159524, 0.99585154926481068, -0.99993798457698846, 0.0032695902323391923, -0.010645974817896628, -0.0042184991993319935, -0.99589951763089646, 0.090367887255669022]
 t_camera2gimbal: [0.11420047514637587, -0.014498779217838579, 0.096454066273598038]
 
-#####-----cboard参数-----#####
-quaternion_canid: 0x100
-bullet_speed_canid: 0x101
-send_canid: 0xff
-can_interface: "can0"
+#####-----旧CBoard CAN参数（当前0x5A Gimbal路径不读取）-----#####
+quaternion_canid: 0x100 # 旧CBoard四元数CAN ID
+bullet_speed_canid: 0x101 # 旧CBoard弹速CAN ID
+send_canid: 0xff # 旧CBoard发帧CAN ID
+can_interface: "can0" # 旧CBoard SocketCAN网卡
 
-#####-----gimbal参数-----#####
+#####-----0x5A云台串口-----#####
+# 下位机虚拟串口；必须与ls -l /dev/gimbal指向的设备一致，否则启动即报串口错误。
 com_port: "/dev/gimbal"
-yaw_kp: 0
-yaw_kd: 0
-pitch_kp: 0
-pitch_kd: 0
+# 0x5A遥测当前没有有效弹速时使用的兜底弹速，单位m/s；影响飞行时间/提前量，不能随意改。
+bullet_speed_default: 22
+# 以下四个增益是旧Gimbal实现保留字段，当前0x5A绝对角路径不读取，现场闭环在下位机。
+yaw_kp: 0 # 旧字段，当前0x5A绝对角路径不读取
+yaw_kd: 0 # 旧字段，当前0x5A绝对角路径不读取
+pitch_kp: 0 # 旧字段，当前0x5A绝对角路径不读取
+pitch_kd: 0 # 旧字段，当前0x5A绝对角路径不读取
 
-#####-----planner-----#####
+#####-----Planner/MPC-----#####
+# MPC内部参考轨迹偏差阈值，单位rad；越小越保守。它不等价于真实云台误差，后者由开火门控检查。
 fire_thresh: 0.0035
 
-max_yaw_acc: 50
-# 999 rad/s相当于放开速度约束，仅保留为求解器硬边界
+# 角加速度硬约束，单位rad/s^2；减小更平顺但跟踪变慢，增大响应快但易抖/过冲。
+max_yaw_acc: 50 # rad/s^2，Yaw角加速度硬上限
+# 角速度状态硬边界，单位rad/s；999相当于放开，只保留求解器数值边界。
 max_yaw_vel: 999
+# Q对角项：[角度误差,角速度误差]权重；Q越大越追参考，过大可能使输出过硬。
 Q_yaw: [9e6, 0]
-R_yaw: [1]
+# R控制量权重；越大越温和/省控制量，越小越激进，过小易振荡。
+R_yaw: [1] # Yaw角加速度控制权重
 
-max_pitch_acc: 100
-# 俯仰轴同样放开速度约束，避免影响原有快速响应
+max_pitch_acc: 100 # rad/s^2，Pitch角加速度硬上限
 max_pitch_vel: 999
-Q_pitch: [9e6, 0]
-R_pitch: [1]
+Q_pitch: [9e6, 0] # Pitch状态权重[角度,角速度]
+R_pitch: [1] # Pitch角加速度控制权重
 
-#####-----buff_detector参数-----#####
-model: "assets/yolo11_buff_int8.xml"
-
-#####-----buff_aimer参数-----#####
-fire_gap_time: 0.700   # s
-predict_time: 0.120     # s
+#####-----能量机关参数（自瞄debug入口不使用）-----#####
+# 以下参数只被Buff_Detector/Aimer链路读取，不会影响auto_aim_debug_mpc。
+model: "assets/yolo11_buff_int8.xml" # 仅能量机关检测模型
+fire_gap_time: 0.700 # s，仅能量机关开火间隔
+predict_time: 0.120 # s，仅能量机关额外预测时间

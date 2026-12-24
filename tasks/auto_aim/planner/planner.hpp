@@ -10,6 +10,7 @@
 
 namespace auto_aim
 {
+// MPC离散周期为10ms；模型预测2s，发送半时域（未来0.5s）的规划状态
 constexpr double DT = 0.01;
 constexpr int HALF_HORIZON = 50;
 constexpr int HORIZON = HALF_HORIZON * 2;
@@ -18,11 +19,16 @@ using Trajectory = Eigen::Matrix<double, 4, HORIZON>;  // yaw, yaw_vel, pitch, p
 
 struct Plan
 {
+  // false表示释放云台；true表示本帧允许上位机接管云台
   bool control;
+  // Planner内部开火候选；主入口还会叠加真实云台误差和稳定时间门控
   bool fire;
+  // 弹道与飞行时间预测得到的理想命中角，单位rad
   float target_yaw;
   float target_pitch;
+  // 经MPC求解并限幅后实际下发的云台角，单位rad
   float yaw;
+  // 规划角速度/角加速度：当前0x5A只发角度，这些字段主要用于调试和后续前馈扩展
   float yaw_vel;
   float yaw_acc;
   float pitch;
@@ -35,6 +41,7 @@ struct Plan
 class Planner
 {
 public:
+  // 当前预测装甲板的云台系位置与朝向，供调试重投影使用：[x,y,z,yaw]
   Eigen::Vector4d debug_xyza;
   Planner(const std::string & config_path);
 
@@ -42,16 +49,23 @@ public:
   Plan plan(std::optional<Target> target, double bullet_speed);
 
 private:
+  // 固定Yaw/Pitch安装或经验偏置，内部换算为rad
   double yaw_offset_;
   double pitch_offset_;
+  // 手眼模型之外的残余枪口下偏，单位m；按atan(m/距离)做抬头补偿
   double muzzle_drop_residual_;
+  // MPC内部参考误差阈值，单位rad；不是实测云台误差
   double fire_thresh_;
+  // 自主开火总开关，同时控制是否请求预转摩擦轮
   bool auto_fire_;
+  // 按目标角速度切换延迟时间的阈值和两档延迟，单位rad/s、s
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
+  // EKF线性速度与角速度的规划副本阻尼区间，分别对应m/s和rad/s
   double prediction_linear_deadband_;
   double prediction_linear_full_speed_;
   double prediction_angular_deadband_;
   double prediction_angular_full_speed_;
+  // -1表示尚未锁板；非负值表示当前持续使用的装甲板序号
   int locked_armor_id_ = -1;
 
   TinySolver * yaw_solver_;

@@ -30,6 +30,7 @@ const std::string keys =
 
 using namespace std::chrono_literals;
 
+// 正式模式入口：自瞄沿用Planner/0x5A，另外保留能量机关与录制逻辑。
 int main(int argc, char * argv[])
 {
   cv::CommandLineParser cli(argc, argv, keys);

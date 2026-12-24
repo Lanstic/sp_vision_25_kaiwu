@@ -18,9 +18,11 @@ namespace auto_aim
 class Target
 {
 public:
+  // 目标类别来自装甲板分类结果，同时决定优先级、装甲板数量和半径模型
   ArmorName name;
   ArmorType armor_type;
   ArmorPriority priority;
+  // 调试标记：本轮是否发生过装甲板跳变
   bool jumped;
   int last_id;  // debug only
 
@@ -40,8 +42,10 @@ public:
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
+  // 按固定装甲板相位枚举当前旋转车的全部候选装甲板，每项为[x,y,z,angle]
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
 
+  // 半径/对面半径超出物理范围时认为滤波器发散
   bool diverged() const;
 
   bool convergened();
@@ -51,7 +55,9 @@ public:
   bool checkinit();
 
 private:
+  // 装甲板数量：普通步兵/英雄4块，平衡步兵2块，前哨站/基地3块
   int armor_num_;
+  // 观测切换次数和观测累计次数，用于收敛与初始化判断
   int switch_count_;
   int update_count_;
 
@@ -60,8 +66,10 @@ private:
   std::uint32_t seen_armor_ids_ = 0;
 
   tools::ExtendedKalmanFilter ekf_;
+  // 最近一次预测/观测对应的相机时间
   std::chrono::steady_clock::time_point t_;
 
+  // 将装甲板观测转换为[yaw,pitch,distance,armor_angle]，单位为rad/rad/m/rad
   void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;

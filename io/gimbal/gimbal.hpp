@@ -55,11 +55,14 @@ enum class GimbalMode
 
 struct GimbalState
 {
+  // 下位机回传的云台绝对角与角速度，角度单位为rad，速度单位为rad/s
   float yaw;
   float yaw_vel;
   float pitch;
   float pitch_vel;
+  // 0x5A遥测无有效弹速时使用配置中的bullet_speed_default
   float bullet_speed;
+  // 当前0x5A遥测固定为0，不能作为真实发弹数使用
   uint16_t bullet_count;
 };
 
