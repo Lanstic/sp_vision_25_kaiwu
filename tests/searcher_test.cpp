@@ -73,8 +73,8 @@ int main()
 
   CHECK(std::abs(unwrapped_yaw - scan_start_plan.yaw - 2.0 * CV_PI) < 0.03);
   CHECK(max_yaw_step < 0.02);
-  CHECK(pitch_at_quarter > scan_start_plan.pitch + 0.28);
-  CHECK(max_pitch - min_pitch > 0.58);
+  CHECK(pitch_at_quarter > scan_start_plan.pitch + 0.40);
+  CHECK(max_pitch - min_pitch > 0.82);
 
   // 连续下一圈位置与速度连续，不出现2pi跳变或正弦相位跳变
   auto next_cycle = searcher.search(scan_start + 4010ms, 0.0, 0.0);
