@@ -46,7 +46,8 @@ int main()
   CHECK(entry_start_plan.control);
   CHECK(std::abs(entry_start_plan.yaw + 0.10F) < 1e-5F);
   auto entry_mid = searcher.search(entry_start + 300ms, 42.0, 42.0);
-  auto entry_end = searcher.search(entry_start + 600ms, 42.0, 42.0);
+  const auto entry_end_time = entry_start + 600ms;
+  auto entry_end = searcher.search(entry_end_time, 42.0, 42.0);
   CHECK(!entry_mid.fire);
   CHECK(!entry_mid.fric_on);
   CHECK(std::abs(entry_mid.yaw + 0.10F) < 1e-5F);
@@ -61,7 +62,7 @@ int main()
   double max_yaw_step = 0.0;
   double pitch_at_quarter = 0.0;
   for (int i = 1; i <= 800; ++i) {
-    const auto now = entry_end + std::chrono::milliseconds(10 * i);
+    const auto now = entry_end_time + std::chrono::milliseconds(10 * i);
     auto plan = searcher.search(now, 0.0, 0.0);
     const double yaw_step = unwrap_delta(previous.yaw, plan.yaw);
     CHECK(yaw_step >= -1e-4);
@@ -81,7 +82,7 @@ int main()
   CHECK(max_pitch - min_pitch > 0.17);
 
   // 连续下一圈保持同一朝向继续转，不发生2pi回跳
-  auto next_cycle = searcher.search(entry_end + 8010ms, 0.0, 0.0);
+  auto next_cycle = searcher.search(entry_end_time + 8010ms, 0.0, 0.0);
   const double boundary_step = unwrap_delta(previous.yaw, next_cycle.yaw);
   CHECK(boundary_step >= -1e-4 && boundary_step < 0.02);
   CHECK(next_cycle.control && !next_cycle.fire && !next_cycle.fric_on);
