@@ -12,11 +12,11 @@ namespace
 constexpr double SEARCH_DELAY_S = 0.4;
 constexpr double ENTRY_DURATION_S = 0.6;
 constexpr double REVOLUTION_DURATION_S = 8.0;
-// 世界坐标 pitch 向上为负：先抬头12°，再在全周旋转中完成10°幅值的两次上下摆动
-constexpr double SEARCH_ENTRY_RAISE_RAD = 12.0 / 57.3;
-constexpr double PITCH_SWEEP_RAD = 10.0 / 57.3;
-// 搜索按当前姿态相对抬头，但仍限制在最上仰约37°，避免狭窄行程机械顶限位
-constexpr double SEARCH_PITCH_MOST_UP_RAD = -0.65;
+// 世界坐标 pitch 向上为负：先把镜头带入固定可见的上仰带，再在整圈内上下摆动
+constexpr double SEARCH_PITCH_HIGH_MIN_RAD = -0.45;
+constexpr double SEARCH_PITCH_HIGH_MAX_RAD = -0.25;
+// 高点到低点的俯仰差约17°，避免沿用丢失目标前的低头姿态导致一直贴低处
+constexpr double PITCH_SWEEP_RAD = 17.0 / 57.3;
 
 Plan hold_plan(double yaw, double pitch)
 {
@@ -65,8 +65,9 @@ Plan Searcher::search(
     // 每次搜索都从实测姿态起步，避免目标丢失前规划值与实际云台存在差值时出现跳变
     base_yaw_ = current_yaw;
     search_pitch_start_ = current_pitch;
+    // 若当前已处正常上仰区则保持该高度；若正低头则强制进入上仰带，保证搜索时看得到上下变化
     search_pitch_high_ = std::clamp(
-      current_pitch - SEARCH_ENTRY_RAISE_RAD, SEARCH_PITCH_MOST_UP_RAD, 1.2);
+      current_pitch, SEARCH_PITCH_HIGH_MIN_RAD, SEARCH_PITCH_HIGH_MAX_RAD);
   }
 
   const double elapsed = tools::delta_time(now, search_start_);
