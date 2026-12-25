@@ -49,7 +49,7 @@ int main()
   CHECK(std::abs(scan_start_plan.yaw + 0.10F) < 1e-5F);
   CHECK(std::abs(scan_start_plan.pitch - 0.30F) < 1e-5F);
 
-  // 整整4s展开一周并完成两个2s正弦周期，全程无开火请求
+  // 整整4s反向展开一周并完成两个2s正弦周期，全程无开火请求
   auto previous = scan_start_plan;
   double unwrapped_yaw = scan_start_plan.yaw;
   double min_pitch = scan_start_plan.pitch;
@@ -60,7 +60,7 @@ int main()
     const auto now = scan_start + std::chrono::milliseconds(10 * i);
     auto plan = searcher.search(now, 0.0, 0.0);
     const double yaw_step = unwrap_delta(previous.yaw, plan.yaw);
-    CHECK(yaw_step >= -1e-4);
+    CHECK(yaw_step <= 1e-4);
     max_yaw_step = std::max(max_yaw_step, std::abs(yaw_step));
     unwrapped_yaw += yaw_step;
     min_pitch = std::min(min_pitch, static_cast<double>(plan.pitch));
@@ -71,7 +71,7 @@ int main()
     previous = plan;
   }
 
-  CHECK(std::abs(unwrapped_yaw - scan_start_plan.yaw - 2.0 * CV_PI) < 0.03);
+  CHECK(std::abs(unwrapped_yaw - scan_start_plan.yaw + 2.0 * CV_PI) < 0.03);
   CHECK(max_yaw_step < 0.02);
   CHECK(pitch_at_quarter > scan_start_plan.pitch + 0.40);
   CHECK(max_pitch - min_pitch > 0.82);
@@ -79,7 +79,7 @@ int main()
   // 连续下一圈位置与速度连续，不出现2pi跳变或正弦相位跳变
   auto next_cycle = searcher.search(scan_start + 4010ms, 0.0, 0.0);
   const double boundary_step = unwrap_delta(previous.yaw, next_cycle.yaw);
-  CHECK(boundary_step >= -1e-4 && boundary_step < 0.02);
+  CHECK(boundary_step <= 1e-4 && boundary_step > -0.02);
   CHECK(next_cycle.control && !next_cycle.fire && !next_cycle.fric_on);
 
   return 0;

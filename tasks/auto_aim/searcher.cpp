@@ -63,8 +63,9 @@ Plan Searcher::search(
   const double revolutions = std::floor(elapsed / REVOLUTION_DURATION_S);
   const double phase = std::fmod(elapsed, REVOLUTION_DURATION_S) / REVOLUTION_DURATION_S;
 
-  // yaw匀速连续整圈；pitch使用标准正弦，4s恰好完成两个2s周期且圈间导数连续
-  const double search_yaw = base_yaw_ + 2.0 * CV_PI * (revolutions + phase);
+  // yaw匀速连续整圈，方向与底盘小陀螺正方向相反；pitch使用标准正弦，
+  // 4s恰好完成两个2s周期且圈间导数连续
+  const double search_yaw = base_yaw_ - 2.0 * CV_PI * (revolutions + phase);
   const double search_pitch =
     base_pitch_ + PITCH_SINE_AMPLITUDE_RAD *
                     std::sin(2.0 * CV_PI * elapsed / PITCH_SINE_PERIOD_S);
