@@ -142,3 +142,13 @@ if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_
 else()
     message(STATUS "ROS2 environment not found, skipping ROS2-related code.")
 endif()
+
+# 真实相机 + ROS2 导航/决策联调节点：仅依赖基础 ROS2 消息，不发布 /cmd_shoot。
+find_package(sensor_msgs QUIET)
+if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND sensor_msgs_FOUND)
+    add_executable(autoaim_ros2_node ros2/autoaim_ros2_node.cpp)
+    target_link_libraries(autoaim_ros2_node ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+    ament_target_dependencies(autoaim_ros2_node rclcpp std_msgs sensor_msgs)
+else()
+    message(STATUS "ROS2 sensor_msgs not found, skipping autoaim_ros2_node.")
+endif()
