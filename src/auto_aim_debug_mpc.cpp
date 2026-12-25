@@ -49,7 +49,7 @@ int main(int argc, char * argv[])
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
-  auto_aim::Searcher searcher;
+  auto_aim::Searcher searcher(config_path);
 
   auto config = tools::load(config_path);
   const double auto_fire_gimbal_tolerance =

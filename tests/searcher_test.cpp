@@ -33,15 +33,19 @@ int main()
   target_plan.pitch = target_plan.target_pitch = 0.22F;
   searcher.observe_target(target_plan, start);
 
-  // 丢失后前0.4s保持当前实测姿态，不沿用过期规划值或请求开火
+  // 丢失后前2s保持当前实测姿态，不沿用过期规划值或请求开火
   auto hold = searcher.search(start + 200ms, -0.10, 0.14);
   CHECK(hold.control);
   CHECK(!hold.fire);
   CHECK(std::abs(hold.yaw + 0.10F) < 1e-5F);
   CHECK(std::abs(hold.pitch - 0.14F) < 1e-5F);
+  auto late_hold = searcher.search(start + 1500ms, -0.10, 0.14);
+  CHECK(late_hold.control);
+  CHECK(std::abs(late_hold.yaw + 0.10F) < 1e-5F);
+  CHECK(std::abs(late_hold.pitch - 0.14F) < 1e-5F);
 
-  // 0.4s后从当前实测姿态开始正弦摆动与匀速整圈，不再依赖绝对俯仰方向假设
-  const auto scan_start = start + 400ms;
+  // 2s后从当前实测姿态开始正弦摆动与匀速整圈，不再依赖绝对俯仰方向假设
+  const auto scan_start = start + 2000ms;
   auto scan_start_plan = searcher.search(scan_start, -0.10, 0.30);
   CHECK(scan_start_plan.control);
   CHECK(!scan_start_plan.fire);
