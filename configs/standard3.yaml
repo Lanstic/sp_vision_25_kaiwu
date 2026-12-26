@@ -161,6 +161,11 @@ max_pitch_vel: 999
 Q_pitch: [9e6, 0] # Pitch状态权重[角度,角速度]
 R_pitch: [1] # Pitch角加速度控制权重
 
+#####-----Searcher主动搜索-----#####
+# 目标丢失后先保持当前指向的等待时间，单位s；等待期间不转圈不点头，给旋转目标换到下一块装甲板留时间。
+# 当前2.0s；调大更不易被短暂遮挡误触发整圈搜索，但重新主动寻找更慢；调小更积极但旋转目标可能频繁转圈。
+search_delay_s: 2.0
+
 #####-----能量机关参数（自瞄debug入口不使用）-----#####
 # 以下参数只被Buff_Detector/Aimer链路读取，不会影响auto_aim_debug_mpc。
 model: "assets/yolo11_buff_int8.xml" # 仅能量机关检测模型

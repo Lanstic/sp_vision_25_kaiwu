@@ -4,12 +4,12 @@
 #include <cmath>
 
 #include "tools/math_tools.hpp"
+#include "tools/yaml.hpp"
 
 namespace auto_aim
 {
 namespace
 {
-constexpr double SEARCH_DELAY_S = 0.4;
 constexpr double REVOLUTION_DURATION_S = 4.0;
 // 以搜索起点实测pitch为中心做标准正弦摆动，避免绝对方向/限位假设导致整段贴边
 constexpr double PITCH_SINE_PERIOD_S = 2.0;
@@ -27,6 +27,14 @@ Plan hold_plan(double yaw, double pitch)
 }
 
 }  // namespace
+
+Searcher::Searcher(const std::string & config_path)
+{
+  auto yaml = tools::load(config_path);
+  if (yaml["search_delay_s"]) {
+    search_delay_s_ = std::max(0.0, yaml["search_delay_s"].as<double>());
+  }
+}
 
 void Searcher::observe_target(const Plan & plan, std::chrono::steady_clock::time_point now)
 {
@@ -47,7 +55,7 @@ Plan Searcher::search(
   }
 
   const double missing_time = tools::delta_time(now, missing_since_);
-  if (!searching_ && missing_time < SEARCH_DELAY_S) {
+  if (!searching_ && missing_time < search_delay_s_) {
     return hold_plan(current_yaw, current_pitch);
   }
 
