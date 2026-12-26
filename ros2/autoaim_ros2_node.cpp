@@ -78,6 +78,8 @@ public:
       this->declare_parameter<double>("auto_fire_gimbal_tolerance", 0.8) / 57.3;
     auto_fire_hold_time_ =
       this->declare_parameter<double>("auto_fire_hold_time", 0.12);
+    search_detect_hz_ = this->declare_parameter<double>("search_detect_hz", 10.0);
+    disabled_sleep_ms_ = this->declare_parameter<double>("disabled_sleep_ms", 20.0);
 
     auto yaml = tools::load(config_path_);
     if (yaml["bullet_speed_default"]) {
@@ -153,7 +155,46 @@ public:
   {
     cv::Mat img;
     Clock::time_point t;
+    bool was_enabled = false;
+    Clock::time_point last_process_end{};
     while (rclcpp::ok() && !quit_.load()) {
+      const auto loop_now = Clock::now();
+      const bool enabled = effectiveEnabled(loop_now);
+      if (!enabled) {
+        // Do not run camera capture/YOLO/Tracker while autoaim is gated off.
+        // This saves ~1.5 CPU cores on the Jetson so navigation keeps its
+        // timing budget during patrol.
+        if (was_enabled) {
+          std::lock_guard<std::mutex> lock(target_mutex_);
+          latest_raw_detections_ = 0;
+          latest_detections_ = 0;
+          latest_tracker_state_ = "disabled";
+          latest_frame_time_ = loop_now;
+          has_target_ = false;
+          latest_target_.reset();
+        }
+        was_enabled = false;
+        std::this_thread::sleep_for(
+          std::chrono::milliseconds(
+            static_cast<int64_t>(std::max(1.0, disabled_sleep_ms_))));
+        continue;
+      }
+      was_enabled = true;
+      // While searching with no target, throttle detection to keep CPU headroom
+      // for navigation; once a target appears run at full camera rate.
+      bool had_target = false;
+      {
+        std::lock_guard<std::mutex> lock(target_mutex_);
+        had_target = has_target_;
+      }
+      if (!had_target && search_detect_hz_ > 0.0 && last_process_end.time_since_epoch().count() != 0) {
+        const auto next_due = last_process_end +
+          std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(1.0 / search_detect_hz_));
+        if (Clock::now() < next_due) {
+          std::this_thread::sleep_until(next_due);
+        }
+      }
       Eigen::Quaterniond q;
       if (use_video_) {
         if (!readVideoFrame(img, t)) {
@@ -214,6 +255,9 @@ public:
         has_target_ = false;
       }
       camera_frames_++;
+      if (targets.empty()) {
+        last_process_end = Clock::now();
+      }
     }
   }
 
@@ -358,9 +402,13 @@ private:
 
   void onEnable(const std_msgs::msg::Bool::SharedPtr msg)
   {
-    enable_cmd_ = msg->data;
-    last_enable_msg_ = Clock::now();
-    has_enable_msg_ = true;
+    const bool enabled = msg->data;
+    {
+      std::lock_guard<std::mutex> lock(enable_mutex_);
+      enable_cmd_ = enabled;
+      last_enable_msg_ = Clock::now();
+      has_enable_msg_ = true;
+    }
     if (enable_cmd_ != last_logged_enable_cmd_) {
       last_logged_enable_cmd_ = enable_cmd_;
       RCLCPP_INFO(
@@ -372,6 +420,7 @@ private:
   bool effectiveEnabled(Clock::time_point now) const
   {
     if (!require_enable_) return true;
+    std::lock_guard<std::mutex> lock(enable_mutex_);
     if (!has_enable_msg_ || !enable_cmd_) return false;
     if (require_enable_ && enable_timeout_s_ > 0.0 &&
       std::chrono::duration<double>(now - last_enable_msg_).count() > enable_timeout_s_)
@@ -593,6 +642,9 @@ private:
   std::string latest_tracker_state_ = "lost";
   std::atomic<uint64_t> camera_frames_{0};
 
+  double search_detect_hz_ = 10.0;
+  double disabled_sleep_ms_ = 20.0;
+  mutable std::mutex enable_mutex_;
   std::atomic<bool> enable_cmd_{false};
   bool has_enable_msg_ = false;
   Clock::time_point last_enable_msg_{};
