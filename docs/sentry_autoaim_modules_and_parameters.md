@@ -248,7 +248,15 @@ MPC不应对单次现象直接大幅改Q/R。先确认检测、EKF `w`、端到�
 - **分段统计**：调试入口每5 s写日志。`camera stats` 保留 read、gimbal.q、yolo.detect、tracker.track、reproject、display 的平均/最大值及本周期帧数；`camera diagnostics` 给出该周期 `frames/elapsed` 的 `fps`、`age`（SDK交还时间到跟踪完成的帧年龄）和 `ui`（绘制+显示+waitKey合计，仅显示帧）平均/最大值。各段最大值可能来自不同帧，不能相加当作单帧总耗时；显示关闭时ui样本为0。`planner stats` 周期同为5 s。
 - **ROS 2状态**：保留原字段，新增 `frame_age_ms`（无已处理帧为-1）、`frame_fresh`、`frame_timeout_ms`、`pre_detect_ms`（采集时间到YOLO开始）、`detect_ms`（YOLO调用）、`candidate`（tracker处于`detecting`候选确认）、`hold`（搜索器处于HOLD）与 `search_phase`（`IDLE/HOLD/SEARCH`）。使能但帧过期、无已处理帧或云台遥测不新鲜时：`engaged=false`、`control=false`、`target_present=false`，不发布新的 `/cmd_gimbal_joint` 位置指令，并复位等待、搜索和规划器暂存目标。
 - **ROS 2节流**：只看上一处理周期 tracker 过滤后是否完全没有框；仍有框（含候选确认/短时丢失容错）不额外休眠，完全无框才按 `search_detect_hz` 限频，冷却从上轮处理开始时刻起算。此节点仍无 `/cmd_shoot` 发布者，自主开火不在本节点启用。
-- **验证边界**：队列覆盖/清理、300 ms边界、Searcher阶段/复位有离线测试；海康恢复用假SDK/假USB在Linux CTest验证调用与回收路径。实际编译、带负载FPS/帧龄、真实相机断流与USB复位、IMU中断、下位机保持/制动/开火必须按上车门禁另行验证。
+- **验证边界**：队列覆盖/清理、300 ms边界、Searcher阶段/复位有离线测试；海康恢复用假SDK/假USB在Linux CTest验证调用与回收路径。Jetson上的编译、6项离线测试与仅相机的真实取流烟测见 `docs/remaining_issues_verification.md`；带负载FPS/帧龄、真实相机断流与USB复位、IMU中断、下位机保持/制动/开火未验证。
+
+### 4.8 海康 ARM64 SDK 运行库
+
+- **仓库自带版本**：`io/hikrobot/lib/arm64` 随源码提供完整 MVS 4.9.0.3 运行库，共21个文件（约37 MB）；主库 `libMvCameraControl.so` 为7,581,792字节，SHA-256 `ececf9cb95df1ed5346bbf8f695744281050131f429990fd749d1cba8c0a335f`，与真机 `/opt/MVS/lib/aarch64/libMvCameraControl.so.4.9.0.3` 一致。提交 `4fd1aa5` 从原Jetson仓库 `8392f7a` 同步了这套文件，包括 `libMvUsb3vTL.so` 等USB传输、wrapper和producer配套库。
+- **旧库现象与原因**：旧分支只有2024年的单个6,605,874字节主库（SHA-256前缀 `2bea133648d08216`），缺少配套库；在MV-CS004-10UC真机上，清除非登录环境后 `MV_CC_EnumDevices` 反复返回 `0x80000006`（资源申请失败）。显式令动态链接器选择系统4.9库后可以枚举并采图，说明失败来自随程序优先加载的旧SDK，不是本次相机队列/恢复源码引入。
+- **不要只换主库**：部署或更新时须保留整套21个库及其可执行位，不能把旧主库或旧配套库与新版本混用。`io/CMakeLists.txt` 将 `io/hikrobot/lib/arm64` 加入链接目录并形成构建产物的RUNPATH；新构建优先解析到源码树内新版主库。移动独立可执行文件时需同时带上整套库或保证目标机已装同版MVS并用环境选择正确路径。
+- **环境优先级**：原真机的 `/etc/profile`、`~/.profile`、`~/.bashrc` 还导出了 `MVCAM_SDK_PATH=/opt/MVS`、`MVCAM_COMMON_RUNENV=/opt/MVS/lib`、`MVCAM_GENICAM_CLPROTOCOL=/opt/MVS/lib/CLProtocol`、`ALLUSERSPROFILE=/opt/MVS/MVFG` 和 `LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:$LD_LIBRARY_PATH`。这些变量会令系统库优先；修复验收在非登录SSH环境中不依赖这些导出或手动 `LD_LIBRARY_PATH`，直接使用提交自带的新版运行库。诊断时用 `readelf -d <可执行文件> | grep RUNPATH` 和 `ldd <可执行文件> | grep MvCameraControl` 核实实际加载路径。
+- **验证边界**：真实相机烟测只启动 `camera_test -c=configs/mvs.yaml`，不打开云台串口、不使能摩擦轮、不发送开火；它验证枚举、取流转换和析构，不替代带检测/规划负载的整机门禁。
 
 ## 5. 自主开火当前边界
 

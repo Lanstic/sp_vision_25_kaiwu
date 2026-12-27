@@ -1,6 +1,8 @@
 # 报告遗留问题修复：改动与验证记录
 
-基线：`fix/multi-target-fallback`，起点提交 `4dd933b`。本记录只陈述本机实际执行的验证；没有执行的编译、CTest 和实车项目明确标为未验证。
+基线：`fix/multi-target-fallback`，起点提交 `4dd933b`。本记录只陈述实际执行的验证；没有执行的编译、CTest 和实车项目明确标为未验证。
+
+> 状态更新（2026-12-27）：第2、3、5节保留提交 `627011e` 刚完成时的Windows本机原始记录，其中“未编译/未实机验证”不是当前状态。同日Jetson真机编译、CTest、真实相机烟测及随后补齐MVS ARM64运行库的结果见第6节。
 
 ## 1. 改动对应关系
 
@@ -29,7 +31,7 @@ freshness_test passed: 0/300ms fresh, >300ms and stale/missing/backward timestam
 
 配置解析使用 PyYAML 实测：`configs/sentry.yaml`、`configs/standard3.yaml` 均可解析，`search_delay_s=2.0`、`frame_timeout_s=0.3`、`imu_timeout_s=0.3`。`git diff --check` 退出0。对修改的C++/头文件做了括号平衡扫描，均balanced；这只是文本检查，不等于编译通过。
 
-## 3. 未验证（不能写成通过）
+## 3. 提交627011e时的未验证项（Windows本机）
 
 - **完整构建与链接全部未执行**：没有项目依赖。所有涉及 Target/Eigen、OpenCV、YAML、OpenVINO、rclcpp 的改动均未编译，包括自动目标/规划/Searcher/时序测试和假SDK测试。
 - **以下已写或已扩展的 CTest 未在本机运行**：`searcher_test`、`tracker_test`、`target_update_balance_test`、`camera_queue_test`（CMake目标）、`freshness_test`（CMake目标）、`hikrobot_recovery_test`。其中假SDK/假USB测试仅在 `CMAKE_SYSTEM_NAME == Linux` 注册；它用真实 `io/hikrobot/hikrobot.cpp` 加替代的MVS/libusb函数验证报告列出的七类场景，但本机无法编译验证该测试代码本身。
@@ -47,8 +49,33 @@ ctest --test-dir build --output-on-failure -R 'tracker_test|searcher_test|target
 
 如果目标机没有ROS 2开发环境，先构建除 `autoaim_ros2_node` 外的目标；ROS节点需另行在带 `rclcpp/std_msgs/sensor_msgs` 的环境编译。通过后按上车门禁：先空载短时启动看窗口/日志/状态字段；再记录同等负载FPS和 `frame_age_ms/pre_detect_ms/detect_ms`；再验证断流、IMU中断、旋转目标、备选接管与搜索阶段；最后在架空/清膛条件下核对下位机行为与开火。
 
-## 5. 本机验证结论
+## 5. 提交627011e时的本机验证结论
 
-已实际通过：队列最新帧与清空语义、时效边界和非法阈值处理（调试断言+Werror+O1）。
+当时已实际通过：队列最新帧与清空语义、时效边界和非法阈值处理（调试断言+Werror+O1）。当时未验证：工程级编译/链接、CTest中其余目标、ROS 2桥接、UI叠加、真实相机/SDK恢复、真实IMU与下位机、实车性能与安全；这些是历史状态，后续真机结果见下节。
 
-未验证：工程级编译/链接、CTest中其余目标、ROS 2桥接、UI叠加、真实相机/SDK恢复、真实IMU与下位机、实车性能与安全。报告结论仍只能是“修复已写入本地源码，待目标机编译和实车回归”，不能写成“实机改善已生效”。
+## 6. Jetson真机补测与ARM64 SDK修复（2026-12-27）
+
+### 6.1 提交627011e的首次真机补测
+
+- 通过SSH登录 `paimiomio@192.168.123.50`（Linux 5.15.199-tegra，6核，g++ 11.4.0，OpenCV 4.8.0，OpenVINO 2024.6.0，ROS Humble）。提交归档部署在独立目录 `~/vision-verify-627011e/src`，没有覆盖或修改原脏工作区 `~/sp_vision_25`（保持 `main`、38项未提交改动）。
+- 真机CMake配置成功，Release构建目标全部链接成功：`auto_aim_debug_mpc`、`camera_test`、`tracker_test`、`searcher_test`、`target_update_balance_test`、`camera_queue_test`、`freshness_test`、`hikrobot_recovery_test`，并加载ROS环境构建 `autoaim_ros2_node`（3,116,608字节）。只编译，没有运行调试、云台或ROS控制节点。
+- Jetson CTest：6/6通过，0失败，总耗时1.68 s（`~/vision-verify-627011e/ctest.log`）；此前Windows本机不能编译的 `hikrobot_recovery_test`、`searcher_test`、扩展的 `tracker_test` 与 `target_update_balance_test` 均在该真机实际通过。
+- 首次仅相机烟测使用非登录SSH默认环境，`MV_CC_EnumDevices` 反复返回 `0x80000006`（资源申请失败），没有帧。这是提交内自带的旧单库被RUNPATH优先加载所致，来源与处理见6.2。
+- 显式 `LD_LIBRARY_PATH=/opt/MVS/lib/aarch64` 选择系统MVS 4.9.0.3后，同一构建的 `camera_test -c=configs/mvs.yaml` （仅相机、无串口）成功取流10秒：共1349条FPS日志，去首条预热后1348条，均值149.87 fps，范围75.24–154.51 fps；日志显示采集线程、守护线程停止和析构正常。该次依赖外部环境覆盖，不作为修复完成结论。
+
+### 6.2 提交4fd1aa5补齐仓库ARM64运行库
+
+- `io/hikrobot/lib/arm64` 从原Jetson仓库干净 `HEAD`（来源提交 `8392f7a`）同步为完整MVS 4.9.0.3运行库：21个文件，约37 MB。`libMvCameraControl.so` 由6,605,874字节旧库替换为7,581,792字节新库，SHA-256 `ececf9cb95df1ed5346bbf8f695744281050131f429990fd749d1cba8c0a335f`，与 `/opt/MVS/lib/aarch64/libMvCameraControl.so.4.9.0.3` 一致；本地逐文件SHA-256与原仓库21个文件全部匹配，保留原Git模式（20个100755，主库100644）。
+- 新提交归档重新部署到全新独立目录 `~/vision-verify-sdkfix/src`，重新配置构建上述8个目标及ROS节点；无编译/链接错误。未改C++源码、接口、线程或控制逻辑。
+
+### 6.3 修复后的清环境验收
+
+- RUNPATH为 `~/vision-verify-sdkfix/src/io/hikrobot/lib/arm64:.../mindvision/lib/arm64`。在显式移除 `LD_LIBRARY_PATH`、`MVCAM_SDK_PATH`、`MVCAM_COMMON_RUNENV`、`MVCAM_GENICAM_CLPROTOCOL`、`ALLUSERSPROFILE` 的非登录环境中运行 `ldd build/camera_test`：退出0，无 `not found`，`libMvCameraControl.so => ~/vision-verify-sdkfix/src/io/hikrobot/lib/arm64/libMvCameraControl.so`，未回落到 `/opt/MVS`。
+- 同一清环境仅运行 `camera_test -c=configs/mvs.yaml` 10秒，未手动设置任何库路径：成功枚举并连续取帧，不再出现 `0x80000006`。共1348条FPS日志，去首条预热后1347条，均值 **149.86 fps**，范围 **73.96–153.26 fps**；没有 warning/error，仅见无显示环境下SDK的 `*******XOpenDisplay Fail *******` 提示，不影响采图。外部 `timeout` 按预期返回124；应用日志显示SIGINT后采集线程、守护线程及析构正常结束（`~/vision-verify-sdkfix/camera_smoke_clean.log`、`ldd_clean.log`）。
+- 修复提交构建上的CTest再次6/6通过，0失败，总耗时1.58 s（`~/vision-verify-sdkfix/ctest.log`）。ROS Humble环境加载后 `ldd build/autoaim_ros2_node` 缺失库为0，海康库解析到该候选源码树；仅编译未运行。
+
+### 6.4 结论与验证边界
+
+已修复：仓库ARM64自带运行库版本落后/配套库缺失导致默认加载时无法枚举真实相机；新提交在非登录、无手动库路径覆盖的环境中已用真实海康MV-CS004-10UC取流验证。这里只验证相机枚举、取流、像素转换、线程退出和析构。
+
+未验证/不应外推：带YOLO/跟踪/MPC负载的FPS与帧龄、UI叠加、真实断流重连与USB复位、IMU中断、云台闭环、下位机保持/制动、摩擦轮、自主开火或任何发射行为；全程没有打开云台串口或启动 `auto_aim_debug_mpc`/`autoaim_ros2_node`。
