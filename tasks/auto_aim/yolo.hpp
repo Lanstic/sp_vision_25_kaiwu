@@ -10,6 +10,9 @@ namespace auto_aim
 class YOLOBase
 {
 public:
+  // YOLO 通过 unique_ptr<YOLOBase> 管理派生后端，必须有虚析构以正确释放 OpenVINO 等资源
+  virtual ~YOLOBase() = default;
+
   virtual std::list<Armor> detect(const cv::Mat & img, int frame_count) = 0;
 
   virtual std::list<Armor> postprocess(

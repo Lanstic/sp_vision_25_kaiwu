@@ -29,6 +29,9 @@ YOLOV8::YOLOV8(const std::string & config_path, bool debug)
   width = yaml["roi"]["width"].as<int>();
   height = yaml["roi"]["height"].as<int>();
   use_roi_ = yaml["use_roi"].as<bool>();
+  if (yaml["display_hz"] && yaml["display_hz"].as<double>() >= 1.0) {
+    display_hz_ = yaml["display_hz"].as<double>();
+  }
   roi_ = cv::Rect(x, y, width, height);
   offset_ = cv::Point2f(x, y);
 
@@ -56,6 +59,8 @@ YOLOV8::YOLOV8(const std::string & config_path, bool debug)
   model = ppp.build();
   compiled_model_ = core_.compile_model(
     model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+  // 复用同一推理请求，避免每帧 create_infer_request 的固定开销
+  infer_request_ = compiled_model_.create_infer_request();
 }
 
 std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
@@ -91,12 +96,11 @@ std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
   ov::Tensor input_tensor(ov::element::u8, {1, 416, 416, 3}, input.data);
 
   /// infer
-  auto infer_request = compiled_model_.create_infer_request();
-  infer_request.set_input_tensor(input_tensor);
-  infer_request.infer();
+  infer_request_.set_input_tensor(input_tensor);
+  infer_request_.infer();
 
   // postprocess
-  auto output_tensor = infer_request.get_output_tensor();
+  auto output_tensor = infer_request_.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
@@ -179,7 +183,7 @@ std::list<Armor> YOLOV8::parse(
     ++it;
   }
 
-  if (debug_) draw_detections(bgr_img, armors, frame_count);
+  if (debug_ && should_draw()) draw_detections(bgr_img, armors, frame_count);
 
   return armors;
 }
@@ -271,6 +275,17 @@ void YOLOV8::save(const Armor & armor) const
   auto file_name = fmt::format("{:%Y-%m-%d_%H-%M-%S}", std::chrono::system_clock::now());
   auto img_path = fmt::format("{}/{}_{}.jpg", save_path_, armor.name, file_name);
   cv::imwrite(img_path, armor.pattern);
+}
+
+bool YOLOV8::should_draw()
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (last_draw_.time_since_epoch().count() != 0) {
+    const auto interval = std::chrono::duration<double>(1.0 / display_hz_);
+    if (std::chrono::duration<double>(now - last_draw_) < interval) return false;
+  }
+  last_draw_ = now;
+  return true;
 }
 
 void YOLOV8::draw_detections(

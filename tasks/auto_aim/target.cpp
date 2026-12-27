@@ -1,5 +1,6 @@
 #include "target.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -174,12 +175,14 @@ void Target::damp_planning_velocity(
 void Target::update(const Armor & armor)
 {
   // 装甲板匹配
-  int id;
   auto min_angle_error = 1e10;
   const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
+  if (xyza_list.empty()) return;
 
+  const int candidate_count = std::min(static_cast<int>(xyza_list.size()), armor_num_);
   std::vector<std::pair<Eigen::Vector4d, int>> xyza_i_list;
-  for (int i = 0; i < armor_num_; i++) {
+  xyza_i_list.reserve(static_cast<std::size_t>(candidate_count));
+  for (int i = 0; i < candidate_count; i++) {
     xyza_i_list.push_back({xyza_list[i], i});
   }
 
@@ -191,8 +194,10 @@ void Target::update(const Armor & armor)
       return ypd1[2] < ypd2[2];
     });
 
-  // 取前3个distance最小的装甲板
-  for (int i = 0; i < 3; i++) {
+  // 取距离最近的至多3块候选装甲板；平衡步兵只有2块，不能固定读3项
+  int id = xyza_i_list.front().second;
+  const int search_count = std::min(3, static_cast<int>(xyza_i_list.size()));
+  for (int i = 0; i < search_count; i++) {
     const auto & xyza = xyza_i_list[i].first;
     Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
     auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
@@ -202,6 +207,11 @@ void Target::update(const Armor & armor)
       id = xyza_i_list[i].second;
       min_angle_error = angle_error;
     }
+  }
+
+  if (id < 0 || id >= armor_num_) {
+    tools::logger()->debug("[Target] Invalid armor id {}, fallback to 0", id);
+    id = 0;
   }
 
   if (id != 0) jumped = true;

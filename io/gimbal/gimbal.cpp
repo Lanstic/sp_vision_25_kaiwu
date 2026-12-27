@@ -134,22 +134,30 @@ std::string Gimbal::str(GimbalMode mode) const
 Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
 {
   using Frame = std::tuple<Eigen::Quaterniond, std::chrono::steady_clock::time_point>;
+  // 相机主循环不能被串口断流/重连长时间阻塞：最多等待约一个 2ms 窗口，
+  // 拿不到可插值样本时退回最近一次有效姿态（而不是每帧阻塞100ms或返回单位阵）
+  constexpr auto WAIT = std::chrono::milliseconds(2);
 
   while (!quit_) {
     Frame a, b;
-    if (!queue_.pop(a, std::chrono::milliseconds(100))) return Eigen::Quaterniond::Identity();
-    if (!queue_.front(b, std::chrono::milliseconds(100))) return std::get<0>(a);
+    if (!queue_.pop(a, WAIT)) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return last_q_;
+    }
+    if (!queue_.front(b, WAIT)) return std::get<0>(a);
 
     auto [q_a, t_a] = a;
     auto [q_b, t_b] = b;
+
+    // 相邻两帧接收时间相同（时钟分辨率或批量入队）时 t_ab 为0，不能再做除法
     auto t_ab = tools::delta_time(t_a, t_b);
-    auto t_ac = tools::delta_time(t_a, t);
-    auto k = t_ac / t_ab;
-    Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
-    if (t < t_a) return q_a;
+    if (t_ab <= 1e-9) return q_a;
+    if (t <= t_a) return q_a;
     if (!(t_a < t && t <= t_b)) continue;
 
-    return q_c;
+    auto t_ac = tools::delta_time(t_a, t);
+    auto k = t_ac / t_ab;
+    return q_a.slerp(k, q_b).normalized();
   }
 
   return Eigen::Quaterniond::Identity();
@@ -327,6 +335,7 @@ void Gimbal::read_thread()
         queue_.push({attitude, receive_time});
 
         std::lock_guard<std::mutex> lock(mutex_);
+        last_q_ = attitude;
         state_.valid = true;
         state_.yaw = imu.yaw;
         state_.yaw_vel = imu.yaw_vel;
@@ -374,6 +383,7 @@ void Gimbal::read_thread()
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    last_q_ = q;
     state_.valid = true;
     state_.yaw = rx_data_.yaw;
     state_.yaw_vel = rx_data_.yaw_vel;

@@ -62,6 +62,8 @@ int tiny_setup(TinySolver** solverp,
     status |= check_dimension("State input cost (R)", "rows",  R.rows(), nu);
     status |= check_dimension("State input cost (R)", "columns",  R.cols(), nu);
     if (status) {
+        tiny_free(solver);
+        *solverp = nullptr;
         return status;
     }
     
@@ -125,6 +127,8 @@ int tiny_setup(TinySolver** solverp,
     // Initialize cache
     status = tiny_precompute_and_set_cache(cache, Adyn, Bdyn, fdyn, work->Q.asDiagonal(), work->R.asDiagonal(), nx, nu, rho, verbose);
     if (status) {
+        tiny_free(solver);
+        *solverp = nullptr;
         return status;
     }
 
@@ -134,6 +138,15 @@ int tiny_setup(TinySolver** solverp,
     }
 
     return 0;
+}
+
+void tiny_free(TinySolver * solver) {
+    if (!solver) return;
+    delete solver->solution;
+    delete solver->cache;
+    delete solver->settings;
+    delete solver->work;
+    delete solver;
 }
 
 int tiny_set_bound_constraints(TinySolver* solver,

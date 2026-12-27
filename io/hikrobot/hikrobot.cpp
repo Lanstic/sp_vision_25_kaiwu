@@ -73,12 +73,14 @@ void HikRobot::capture_start()
   ret = MV_CC_CreateHandle(&handle_, device_list.pDeviceInfo[0]);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_CreateHandle failed: {:#x}", ret);
+    capture_release();
     return;
   }
 
   ret = MV_CC_OpenDevice(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_OpenDevice failed: {:#x}", ret);
+    capture_release();
     return;
   }
 
@@ -92,6 +94,7 @@ void HikRobot::capture_start()
   ret = MV_CC_StartGrabbing(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_StartGrabbing failed: {:#x}", ret);
+    capture_release();
     return;
   }
 
@@ -138,7 +141,14 @@ void HikRobot::capture_start()
         {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
         {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
         {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
-      cv::cvtColor(img, dst_image, type_map.at(pixel_type));
+      const auto type_it = type_map.find(pixel_type);
+      if (type_it == type_map.end()) {
+        // 未知像素格式不能抛异常逃出采集线程（会直接 std::terminate）
+        tools::logger()->warn("Unsupported pixel type: {:#x}", static_cast<unsigned int>(pixel_type));
+        MV_CC_FreeImageBuffer(handle_, &raw);
+        break;
+      }
+      cv::cvtColor(img, dst_image, type_it->second);
       img = dst_image;
 
       queue_.push({img, timestamp});
@@ -160,25 +170,26 @@ void HikRobot::capture_stop()
   capture_quit_ = true;
   if (capture_thread_.joinable()) capture_thread_.join();
 
+  capture_release();
+}
+
+void HikRobot::capture_release()
+{
+  if (handle_ == nullptr) return;
+
   unsigned int ret;
 
   ret = MV_CC_StopGrabbing(handle_);
-  if (ret != MV_OK) {
-    tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
-    return;
-  }
+  if (ret != MV_OK) tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
 
   ret = MV_CC_CloseDevice(handle_);
-  if (ret != MV_OK) {
-    tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
-    return;
-  }
+  if (ret != MV_OK) tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
 
   ret = MV_CC_DestroyHandle(handle_);
-  if (ret != MV_OK) {
-    tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
-    return;
-  }
+  if (ret != MV_OK) tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
+
+  // 无论各步返回码如何都视为句柄已释放，避免重连时重复使用或泄漏
+  handle_ = nullptr;
 }
 
 void HikRobot::set_float_value(const std::string & name, double value)

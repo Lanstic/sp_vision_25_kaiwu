@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <list>
+#include <mutex>
 #include <optional>
 
 #include "tasks/auto_aim/target.hpp"
@@ -41,12 +42,17 @@ struct Plan
 class Planner
 {
 public:
-  // 当前预测装甲板的云台系位置与朝向，供调试重投影使用：[x,y,z,yaw]
-  Eigen::Vector4d debug_xyza;
   Planner(const std::string & config_path);
+  ~Planner();
+  Planner(const Planner &) = delete;
+  Planner & operator=(const Planner &) = delete;
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
+
+  // 当前预测装甲板的云台系位置与朝向，供调试重投影使用：[x,y,z,yaw]。
+  // 规划线程写、相机线程读，必须经互斥保护按值取快照
+  Eigen::Vector4d debug_xyza() const;
 
 private:
   // 固定Yaw/Pitch安装或经验偏置，内部换算为rad
@@ -68,8 +74,10 @@ private:
   // -1表示尚未锁板；非负值表示当前持续使用的装甲板序号
   int locked_armor_id_ = -1;
 
-  TinySolver * yaw_solver_;
-  TinySolver * pitch_solver_;
+  TinySolver * yaw_solver_ = nullptr;
+  TinySolver * pitch_solver_ = nullptr;
+  mutable std::mutex debug_mutex_;
+  Eigen::Vector4d debug_xyza_{Eigen::Vector4d::Zero()};
 
   void setup_yaw_solver(const std::string & config_path);
   void setup_pitch_solver(const std::string & config_path);

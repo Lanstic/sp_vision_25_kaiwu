@@ -26,6 +26,9 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
   height = yaml["roi"]["height"].as<int>();
   use_roi_ = yaml["use_roi"].as<bool>();
   use_traditional_ = yaml["use_traditional"].as<bool>();
+  if (yaml["display_hz"] && yaml["display_hz"].as<double>() >= 1.0) {
+    display_hz_ = yaml["display_hz"].as<double>();
+  }
   roi_ = cv::Rect(x, y, width, height);
   offset_ = cv::Point2f(x, y);
 
@@ -187,7 +190,8 @@ std::list<Armor> YOLOV5::parse(
     ++it;
   }
 
-  if (debug_) draw_detections(bgr_img, armors, frame_count);
+  // 调试窗口只按 display_hz 刷新，避免150 FPS下GUI成为主循环瓶颈
+  if (debug_ && should_draw()) draw_detections(bgr_img, armors, frame_count);
 
   return armors;
 }
@@ -221,6 +225,17 @@ cv::Point2f YOLOV5::get_center_norm(const cv::Mat & bgr_img, const cv::Point2f &
   auto h = bgr_img.rows;
   auto w = bgr_img.cols;
   return {center.x / w, center.y / h};
+}
+
+bool YOLOV5::should_draw()
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (last_draw_.time_since_epoch().count() != 0) {
+    const auto interval = std::chrono::duration<double>(1.0 / display_hz_);
+    if (std::chrono::duration<double>(now - last_draw_) < interval) return false;
+  }
+  last_draw_ = now;
+  return true;
 }
 
 void YOLOV5::draw_detections(

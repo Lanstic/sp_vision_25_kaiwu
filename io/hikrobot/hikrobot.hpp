@@ -33,7 +33,7 @@ private:
   std::thread daemon_thread_;
   std::atomic<bool> daemon_quit_;
 
-  void * handle_;
+  void * handle_ = nullptr;
   std::thread capture_thread_;
   std::atomic<bool> capturing_;
   std::atomic<bool> capture_quit_;
@@ -43,6 +43,8 @@ private:
 
   void capture_start();
   void capture_stop();
+  // 按 Stop -> Close -> Destroy 顺序释放相机句柄；每步失败只告警，绝不提前返回
+  void capture_release();
 
   void set_float_value(const std::string & name, double value);
   void set_enum_value(const std::string & name, unsigned int value);

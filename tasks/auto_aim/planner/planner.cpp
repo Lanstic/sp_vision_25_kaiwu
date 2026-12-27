@@ -1,6 +1,7 @@
 #include "planner.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <vector>
 
 #include "tools/math_tools.hpp"
@@ -44,8 +45,32 @@ Planner::Planner(const std::string & config_path)
     prediction_angular_full_speed_ = yaml["prediction_angular_full_speed"].as<double>();
   }
 
-  setup_yaw_solver(config_path);
-  setup_pitch_solver(config_path);
+  // 构造中任一步抛异常时，已分配的另一个求解器也必须回收（析构函数不会为本对象执行）
+  try {
+    setup_yaw_solver(config_path);
+    setup_pitch_solver(config_path);
+  } catch (...) {
+    tiny_free(yaw_solver_);
+    tiny_free(pitch_solver_);
+    yaw_solver_ = nullptr;
+    pitch_solver_ = nullptr;
+    throw;
+  }
+}
+
+Planner::~Planner()
+{
+  // TinyMPC 以裸指针分配；释放不完整会在退出时留下泄漏
+  tiny_free(yaw_solver_);
+  tiny_free(pitch_solver_);
+  yaw_solver_ = nullptr;
+  pitch_solver_ = nullptr;
+}
+
+Eigen::Vector4d Planner::debug_xyza() const
+{
+  std::lock_guard<std::mutex> lock(debug_mutex_);
+  return debug_xyza_;
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
@@ -90,7 +115,10 @@ Plan Planner::plan(Target target, double bullet_speed)
   }
 
   // 红色调试框表示子弹到达时刻锁定的预测装甲板，而不是预测末端位置
-  debug_xyza = predicted_aim_xyza;
+  {
+    std::lock_guard<std::mutex> lock(debug_mutex_);
+    debug_xyza_ = predicted_aim_xyza;
+  }
 
   // 3. Solve yaw
   Eigen::VectorXd x0(2);
@@ -178,7 +206,9 @@ void Planner::setup_yaw_solver(const std::string & config_path)
   Eigen::VectorXd f{{0, 0}};
   Eigen::Matrix<double, 2, 1> Q(Q_yaw.data());
   Eigen::Matrix<double, 1, 1> R(R_yaw.data());
-  tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  if (tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0) != 0) {
+    throw std::runtime_error("TinyMPC yaw solver setup failed");
+  }
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
@@ -208,7 +238,9 @@ void Planner::setup_pitch_solver(const std::string & config_path)
   Eigen::VectorXd f{{0, 0}};
   Eigen::Matrix<double, 2, 1> Q(Q_pitch.data());
   Eigen::Matrix<double, 1, 1> R(R_pitch.data());
-  tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  if (tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0) != 0) {
+    throw std::runtime_error("TinyMPC pitch solver setup failed");
+  }
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);

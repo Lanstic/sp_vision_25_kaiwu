@@ -95,6 +95,11 @@ add_executable(tracker_test tests/tracker_test.cpp)
 target_link_libraries(tracker_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
 add_test(NAME tracker_test COMMAND tracker_test)
 
+# 平衡步兵双装甲板等少于3板目标的 Target::update 越界回归测试
+add_executable(target_update_balance_test tests/target_update_balance_test.cpp)
+target_link_libraries(target_update_balance_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+add_test(NAME target_update_balance_test COMMAND target_update_balance_test)
+
 target_link_libraries(auto_aim_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
 target_link_libraries(auto_buff_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)
 target_link_libraries(camera_detect_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools auto_aim io)

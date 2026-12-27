@@ -98,6 +98,8 @@ private:
 
   GimbalMode mode_ = GimbalMode::IDLE;
   GimbalState state_{};
+  // 最近一次有效 IMU 姿态：队列暂时没有可插值样本时兜底，避免阻塞相机主循环
+  Eigen::Quaterniond last_q_ = Eigen::Quaterniond::Identity();
   tools::ThreadSafeQueue<std::tuple<Eigen::Quaterniond, std::chrono::steady_clock::time_point>>
     queue_{1000};
 

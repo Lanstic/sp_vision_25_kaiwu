@@ -1,6 +1,7 @@
 #ifndef AUTO_AIM__YOLOV5_HPP
 #define AUTO_AIM__YOLOV5_HPP
 
+#include <chrono>
 #include <list>
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
@@ -27,6 +28,8 @@ private:
   std::string device_, model_path_;
   std::string save_path_, debug_path_;
   bool debug_, use_roi_, use_traditional_;
+  double display_hz_ = 30.0;
+  std::chrono::steady_clock::time_point last_draw_{};
 
   const int class_num_ = 13;
   const float nms_threshold_ = 0.3;
@@ -53,6 +56,7 @@ private:
   std::list<Armor> parse(double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count);
 
   void save(const Armor & armor) const;
+  bool should_draw();
   void draw_detections(const cv::Mat & img, const std::list<Armor> & armors, int frame_count) const;
   double sigmoid(double x);
 };
