@@ -141,3 +141,15 @@ telemetry_csv_test passed
 O2版本又连续重复5次，5次退出码均为0，四项故障统计逐次一致且均输出`passed`；调试迭代器版本退出码0。close失败用例允许“本批此前已周期flush提交”或“仍为尾批而全部转入dropped”两种合法时序，只断言失败被置位且`written+dropped==4`；本机共7次实测（首次O2、调试版、O2五次重复）均为后者。`git diff --check`通过。
 
 **未验证边界**：再次尝试`ping` Jetson `192.168.123.50`超时，SSH 22端口`Connection timed out`，因此仍未能整机编译/链接或跑CTest，也没有真实CSV重导入。Windows本机g++探测整机入口停在缺少`fmt/core.h`等第三方依赖，未完成入口编译；静态核对三处`put`构造：NO FRAME为36个固定字段+11项EKF循环、正常控制为32个固定字段+4项目标标识分支+11项EKF、相机为17个固定字段，顺序与表头一致。该静态核对不等同于整机编译，真实运行仍需按7.3的安全前提验证。
+
+### 7.5 Jetson真机部署与ARM64编译验证（2026-12-28）
+
+- **部署范围**：通过NoMachine保存的连接元数据重新确认目标为`192.168.123.50`后，SSH恢复可达。用`git archive HEAD`从干净提交`071fbee`生成本地归档（SHA-256 `07b5840678887be57dd53a7c3d37d67ffd68b33db13d8930c074357295faf482`），传到Jetson并核对成功，解包至全新目录`~/vision-telemetry-071fbee/src`。未改动原有`~/sp_vision_25`或此前验证目录。Windows归档时间领先Jetson时钟，解包时tar提示时间戳在未来；构建完成后仅将新部署树源码mtime归一化并重新增量构建确认稳定，未改内容。
+- **目标环境与构建**：Jetson为`5.15.199-tegra`、6核、g++ 11.4.0、OpenCV 4.8.0、ROS Humble。非登录环境执行Release CMake配置成功；首轮构建较长，日志中的未来时间警告来自上述时钟差错位。加载`/opt/ros/humble/setup.bash`后重新配置并构建`autoaim_ros2_node`成功；此前非登录配置对部分ROS2可选代码提示not found，根目录的ROS节点目标在加载环境后实际编译链接成功。随后再次增量构建显示`auto_aim_debug_mpc`和`telemetry_csv_test`均为已构建、无需重编。
+- **产物**（位于Jetson `~/vision-telemetry-071fbee/src/build`）：
+  - `auto_aim_debug_mpc`：2,108,136字节，SHA-256 `4e5716a846fac3a87fa9be272c3ee0592fe6f00a6cc710e1854b8e6bab537dae`。
+  - `telemetry_csv_test`：89,344字节，SHA-256 `0b01af976b988604c517acd03cfe93a3f2ca95f525d196aa558502ce563c874f`。
+  - `autoaim_ros2_node`：3,133,488字节，SHA-256 `50c73b17999e52471d8927038569ec73b9cf118a0522f717b881f5d08c038aa0`。
+- **真机测试**：CTest最终`8/8通过，0失败，总耗时1.66 s`（`~/vision-telemetry-071fbee/ctest_final.log`），包含新增`telemetry_csv_test`及既有7项测试。直接运行ARM64版`telemetry_csv_test`退出0：`write failure written=0 dropped=3`、`flush failure written=0 dropped=4`、`close failure written=0 dropped=4`、`writer exception written=0 dropped=4`，最后输出`telemetry_csv_test passed`。至此`auto_aim_debug_mpc`整机入口在真机实际编译链接通过，不再只是静态核对；此前Windows主机缺依赖未编译的限制由本结果补上。
+- **动态库核验**：Jetson上`ldd auto_aim_debug_mpc`未出现`not found`，`libMvCameraControl.so`解析到新部署树的`io/hikrobot/lib/arm64/libMvCameraControl.so`；`readelf -d`的RUNPATH依次包含部署树Hikrobot/MindVision ARM64库及OpenVINO路径。加载ROS环境后`ldd autoaim_ros2_node`缺失库计数为0。
+- **验证边界**：部署是独立目录中的真机原生构建与测试，**没有安装覆盖现有生产仓库，也没有启动**`auto_aim_debug_mpc`、`autoaim_ros2_node`、`camera_test`或任何串口/云台/摩擦轮/开火程序。因此CTest与直接记录器测试均是硬件无关验证；仍无真机运行产生的CSV、带负载帧率/帧龄、PlotJuggler实机导入、实际落盘故障注入或发射结论。整机真实运行仍需按7.3的安全前提由有权限人员在确认不会发射的条件下进行。
