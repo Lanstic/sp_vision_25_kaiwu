@@ -37,7 +37,15 @@ private:
   std::thread capture_thread_;
   std::atomic<bool> capturing_;
   std::atomic<bool> capture_quit_;
-  tools::ThreadSafeQueue<CameraData> queue_;
+  // 容量仍为1；处理变慢时丢弃队列里的旧帧，保留最新取回的帧
+  tools::ThreadSafeQueue<CameraData, true> queue_;
+
+  // 按实际已达阶段释放 SDK 资源，只对成功进入过的阶段调用对应接口
+  bool handle_created_ = false;
+  bool device_opened_ = false;
+  bool grabbing_ = false;
+  // 本次 capture_start 是否成功进入过采流（守护线程据此决定是否需要复位USB）
+  bool stream_started_ = false;
 
   int vid_, pid_;
 

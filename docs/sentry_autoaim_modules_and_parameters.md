@@ -2,7 +2,7 @@
 
 > 适用入口：`./build/auto_aim_debug_mpc configs/standard3.yaml`
 >
-> 当前本地基线：`fix/upper-radius-github`，提交 `83774b8`
+> 当前文档基线：`fix/multi-target-fallback`（团队分支 `dd7b13f` 之上的本地修复分支）
 >
 > 本文只说明当前上位机实现；下位机协议和执行安全必须单独核对。
 
@@ -17,9 +17,10 @@
   -> Armor 检测结果
   -> Solver PnP + 相机/云台/世界坐标变换
   -> Tracker 优先级、候选确认、EKF
-  -> optional<Target> 最新值队列
+  -> 携带采集时间的帧快照（optional<Target> + capture_time）
+  -> 帧龄/IMU时效门控（过期则禁止控制并复位等待与搜索）
   -> Planner 预测、弹道、MPC
-  -> Searcher 丢目标后的整圈W型搜索
+  -> Searcher 丢目标后的HOLD/整圈+正弦搜索
   -> 真实云台误差门控 + 开火稳定计时
   -> Gimbal 0x5A串口帧
   -> 下位机云台/发射机构
@@ -36,21 +37,23 @@
 
 ### 2.2 线程和队列
 
-1. **相机采集线程**：`io/hikrobot/hikrobot.cpp` 以150 FPS接收图像，写入容量为1的图像队列。
-2. **视觉主循环**：依次执行 `Camera::read` → `Gimbal::q(t)` → `Solver::set_R_gimbal2world` → `YOLO::detect` → `Tracker::track` → 将最新目标推入 `target_queue`。
-3. **100 Hz规划线程**：取最新目标，调用 `Planner::plan`；无目标时调用 `Searcher::search`；做开火收敛门控；调用 `Gimbal::send` 并写 PlotJuggler。
-4. **云台读线程**：`Gimbal::read_thread` 解析0x5A遥测，更新姿态、角度、速度并写入SLERP插值队列。
+1. **相机采集线程**：`io/hikrobot/hikrobot.cpp` 以150 FPS接收图像，写入容量为1的图像队列；队列满时覆盖旧帧。
+2. **视觉主循环**：依次执行 `Camera::read` → `Gimbal::q(t)` → `Solver::set_R_gimbal2world` → `YOLO::detect` → `Tracker::track` → 将本帧快照（采集时间，及可选的唯一目标）覆盖推入 `target_queue`。
+3. **100 Hz规划线程**：取最新帧快照，先检查帧与IMU时效，再调用 `Planner::plan`；新鲜但无目标时调用 `Searcher::search`；做开火收敛门控；调用 `Gimbal::send` 并写 PlotJuggler。
+4. **云台读线程**：`Gimbal::read_thread` 解析0x5A遥测，更新姿态、角度、速度、遥测本机接收时间并写入SLERP插值队列。
 
-启动保护：规划线程在收到第一帧有效云台姿态前只发送释放控制，不发送yaw/pitch角度；否则默认全0状态会被搜索模块误当成真实姿态，造成开机自动低头。
+启动或断流保护：规划线程在无已处理帧、帧龄超过 `frame_timeout_s`、无有效IMU或IMU遥测超过 `imu_timeout_s` 时只发送 `control=false/fire=false/fric_on=false`，不发送yaw/pitch角度；并清零火控等待计时、复位Searcher HOLD/SEARCH进度与Planner暂存目标。收到新鲜帧后，有目标则正常规划，确实无目标则从当时重新等待 `search_delay_s`。
 
-图像队列和目标队列都保留“最新值优先”语义。相机满队列时当前实现丢弃新帧，若推理长期慢于采集，可能留下旧画面；不要在没有测试的情况下随意改队列策略。
+相机单槽和规划输入队列都保留“最新值优先”语义：相机处理慢时丢弃旧帧、保留最新到达帧；断流或 `capture_stop()` 时清空，重连前不会把上一段流的残帧交给消费方。fps不会因覆盖策略提高，持续过载仍会丢帧。
 
-### 2.3 时间戳
+### 2.3 时间戳与时效
 
-- 相机时间戳取收到帧时的 Jetson `steady_clock`，不是硬件曝光结束时间戳。
-- 下位机IMU时间戳与Jetson不同源，因此上位机在收到IMU帧时打本机时间戳。
-- 主循环用相机时间戳调用 `Gimbal::q(t)`，对前后两帧IMU姿态做SLERP。
-- 时间戳若错位，会表现为“预测角正确但云台画面滞后/超前”。
+- 相机时间戳取SDK把缓冲交还后（`MV_CC_GetImageBuffer` 返回成功）的 Jetson `steady_clock`，不是硬件曝光结束时间戳，不含曝光、设备缓存、USB/网络传输。
+- 下位机IMU时间戳与Jetson不同源，因此上位机在收到有效IMU帧时记录本机接收时间 `GimbalState::stamp`。`valid`仅表示曾经收到，是否实时还必须看 `stamp` 的年龄。
+- `Target` 在相机时间 `t` 构造和预测，`frame_time()` 返回最近一次对应相机时间；Tracker消费的每帧都带 `t`。`tools::input_freshness` 只把存在时间戳、时钟未倒退且年龄不超过阈值的输入判为新鲜。
+- 主循环用相机时间戳调用 `Gimbal::q(t)`，对前后两帧IMU姿态做SLERP；拿不到样本时最多等待约2 ms并使用最近有效姿态兜底，不再长时间阻塞。
+- 调试入口默认帧龄与IMU年龄阈值均为0.30 s（`configs/sentry.yaml` 与 `configs/standard3.yaml` 显式写出，非正值回退0.30 s）；经过300 ms仍有效，超过则失效。ROS 2桥接按参数 `target_timeout_s`（默认0.3 s）对采集时间判定 `frame_fresh`，云台遥测用既有 `gimbal_timeout_s`（默认0.5 s）判定。
+- 时间戳若错位，会表现为“预测角正确但云台画面滞后/超前”；帧龄阈值只是停止使用过期结果，并不找回已经损失的检测时间。
 
 ## 3. 文件与模块职责
 
@@ -59,7 +62,7 @@
 | 文件/目录 | 职责 | 修改影响 |
 |---|---|---|
 | `io/camera.*` | 根据 `camera_name` 选择相机驱动 | 改错会启动失败或打开错误设备 |
-| `io/hikrobot/*` | 海康相机曝光、增益、150 FPS采集、断线守护 | 曝光/增益直接影响检测延迟、噪声和灯条过曝 |
+| `io/hikrobot/*` | 海康相机曝光、增益、150 FPS采集、断线恢复 | 曝光/增益直接影响检测延迟、噪声和灯条过曝；恢复策略决定误复位与清理 |
 | `io/gimbal/gimbal.*` | 串口通信、0x5A/旧协议识别、IMU插值、0x5A控制帧 | 改协议字段会影响云台安全与发射 |
 | `io/gimbal/protocol.*` | 旧ASCII协议序列化，仅兼容/测试使用 | 不参与当前0x5A主路径 |
 | `tools/thread_safe_queue.hpp` | 线程安全队列、超时读取、满时覆盖/丢弃策略 | 直接影响延迟与丢帧行为 |
@@ -126,8 +129,9 @@ Planner当前预测与MPC参数：
 
 Searcher当前行为：
 
-- 丢失目标后先保持当前实测姿态2.0 s（`search_delay_s`），给旋转车辆的装甲板转到下一面留出时间，避免短暂不可见就立刻整圈搜索。
+- 丢失目标后先保持当前实测姿态2.0 s（`search_delay_s`，用户确认的上线策略；`configs/sentry.yaml`、`configs/standard3.yaml` 及代码缺省均为2.0，ROS 2节点从同一配置路径构造Searcher）。给旋转车辆的装甲板转到下一面留出时间，避免短暂不可见就立刻整圈搜索。
 - 等待期间云台不转圈、不点头；目标在2.0 s内重新出现则立即取消等待并恢复跟踪。
+- `Searcher::phase()` 区分 `IDLE`（未进入丢失流程/正在跟踪）、`HOLD`（丢失后等待）与 `SEARCH`（已开始整圈+正弦）；`reset()` 清空丢失/等待/搜索进度但保留配置的等待值。断流、无有效IMU、未使能时复位，恢复新鲜输入后重新从HOLD计时，不沿用断流前的搜索相位。
 - 2.0 s后仍无目标才开始搜索：以当前实测pitch为中心，做幅值约25°（峰峰值约50°）、周期2 s的标准正弦上下摆动；半个周期后必然跨越到当前姿态的另一侧，避免整段偏向同一方向。
 - yaw用4 s与底盘小陀螺正方向相反地匀速完成一整圈；4 s内pitch恰好完成两个完整正弦周期，圈间位置和速度均连续，不减速停顿。
 - 搜索从启动时实测姿态开始，不沿用旧规划角。
@@ -196,7 +200,9 @@ Searcher当前行为：
 | `decision_speed` | rad/s | 只决定高低速延迟档；不是最大转速。当前7，所以4 rad/s会走低速档 |
 | `high_speed_delay_time` | s | 高速档额外提前预测；增大会更超前、易过冲 |
 | `low_speed_delay_time` | s | 低速档额外提前预测；当前0 |
-| `search_delay_s` | s | 目标丢失后保持当前指向的等待时间，当前2.0；增大可避免旋转目标换板时误入整圈搜索，过大会减慢主动寻找 |
+| `search_delay_s` | s | 目标丢失后保持当前指向的等待时间，当前及上线策略均为2.0；增大可避免旋转目标换板时误入整圈搜索，过大会减慢主动寻找 |
+| `frame_timeout_s` | s | 仅调试入口：相机帧年龄超过该值即禁止控制并复位；默认/当前0.30，恰好300 ms有效，非正或非有限值回退0.30 |
+| `imu_timeout_s` | s | 仅调试入口：最近有效IMU遥测本机接收时间超过该值即禁止控制并复位；默认/当前0.30，非正值回退0.30 |
 | `prediction_linear_deadband/full_speed` | m/s | 小速度平滑压零；deadband/carrier过高会伤害慢速目标 |
 | `prediction_angular_deadband/full_speed` | rad/s | 小角速度平滑压零；4 rad/s远高于0.30，不会被压低 |
 
@@ -232,6 +238,17 @@ MPC不应对单次现象直接大幅改Q/R。先确认检测、EKF `w`、端到�
 | `quaternion_canid/bullet_speed_canid/send_canid/can_interface` | 旧CBoard/CAN路径字段；当前0x5A Gimbal不读取 |
 | `yaw_kp/yaw_kd/pitch_kp/pitch_kd` | 旧实现保留；当前闭环在下位机，0x5A上位机路径不读取 |
 | `model/fire_gap_time/predict_time` | 能量机关链路参数，自瞄debug入口不读取 |
+
+### 4.7 相机恢复、控制时效与诊断
+
+- **单槽相机队列**：`ThreadSafeQueue<CameraData,true>` 容量1，满时覆盖旧帧；采集线程退出、`capture_stop()` 后清空。`GimbalState::stamp`、Target采集时间与帧快照一起构成控制时效，不从旧结果继续外推/开火。
+- **海康恢复**：一次 `MV_E_NODATA` 只说明本次100 ms没取到数据；连续1、2次继续等待，连续第3次才结束本次采流。其他取图错误立即结束本次采流。守护线程只有在本次 `StartGrabbing` 成功后才 `reset_usb()`；枚举/CreateHandle/OpenDevice/StartGrabbing失败不复位USB，只清理实际到达的阶段。释放按 StopGrabbing（仅已抓流）→ CloseDevice（仅已打开）→ DestroyHandle（仅已创建）顺序；某步返回错误只告警并继续后续步骤。转换失败/未知像素格式/构造或入队异常都先通过守卫归还SDK缓冲。
+- **恢复边界**：这是恢复策略缓解和资源保证，不证明线材、供电、USB负载或调度根因已解决。现场仍需记录首个返回码、连续无数据次数、是否进入过采流并结合日志判断；代码没有在实机验证前宣称消除 `0x80000007`。
+- **调试叠加层**：`debug_display=true` 时创建可拖动缩放的 `WINDOW_NORMAL` 窗口，显示图仍是处理图的0.5倍（不提高算法分辨率），刷新受 `display_hz`（默认30 Hz）限制。左上角三行分别显示状态 `NO FRAME/TRACK/HOLD/SEARCH`、`raw/kept`（过滤前/后框数）、`id/next`（当前匹配板号及下一板序号；无目标为-）。关闭显示后不做绘制、imshow或waitKey。
+- **分段统计**：调试入口每5 s写日志。`camera stats` 保留 read、gimbal.q、yolo.detect、tracker.track、reproject、display 的平均/最大值及本周期帧数；`camera diagnostics` 给出该周期 `frames/elapsed` 的 `fps`、`age`（SDK交还时间到跟踪完成的帧年龄）和 `ui`（绘制+显示+waitKey合计，仅显示帧）平均/最大值。各段最大值可能来自不同帧，不能相加当作单帧总耗时；显示关闭时ui样本为0。`planner stats` 周期同为5 s。
+- **ROS 2状态**：保留原字段，新增 `frame_age_ms`（无已处理帧为-1）、`frame_fresh`、`frame_timeout_ms`、`pre_detect_ms`（采集时间到YOLO开始）、`detect_ms`（YOLO调用）、`candidate`（tracker处于`detecting`候选确认）、`hold`（搜索器处于HOLD）与 `search_phase`（`IDLE/HOLD/SEARCH`）。使能但帧过期、无已处理帧或云台遥测不新鲜时：`engaged=false`、`control=false`、`target_present=false`，不发布新的 `/cmd_gimbal_joint` 位置指令，并复位等待、搜索和规划器暂存目标。
+- **ROS 2节流**：只看上一处理周期 tracker 过滤后是否完全没有框；仍有框（含候选确认/短时丢失容错）不额外休眠，完全无框才按 `search_detect_hz` 限频，冷却从上轮处理开始时刻起算。此节点仍无 `/cmd_shoot` 发布者，自主开火不在本节点启用。
+- **验证边界**：队列覆盖/清理、300 ms边界、Searcher阶段/复位有离线测试；海康恢复用假SDK/假USB在Linux CTest验证调用与回收路径。实际编译、带负载FPS/帧龄、真实相机断流与USB复位、IMU中断、下位机保持/制动/开火必须按上车门禁另行验证。
 
 ## 5. 自主开火当前边界
 
@@ -310,6 +327,8 @@ MPC不应对单次现象直接大幅改Q/R。先确认检测、EKF `w`、端到�
 | 近靶偏低 | `camera_muzzle_vertical_offset_m`、`pitch_offset` | 只改固定角度而忽略距离 |
 | 远/近靶误差方向相反 | 视差补偿和相机外参 | 用一个固定偏移覆盖所有距离 |
 | 目标丢失后原地停 | `max_temp_lost_count`、搜索状态、`fire=false` | 没有确认就增加底盘动作 |
+| 画面不卡但云台一直按旧方向动/开火 | 叠加层是否`NO FRAME`、`frame_age_ms`、`frame_fresh`、IMU `stamp` 与 `control`/`engaged` | 只调搜索或开火阈值；旧帧不能参与控制 |
+| 相机日志频繁 `Reset usb` 或偶发无图 | 连续 `MV_E_NODATA` 次数、是否已成功 `StartGrabbing`、取图/转换/释放返回码 | 一超时就复位USB，或未验证根因就宣称断流消失 |
 | 4 rad/s跟不上 | 下位机USB限速、总延迟、换板、飞行时间 | 只提高 `max_yaw_acc` |
 | 目标切换来回跳 | 候选确认帧数、优先级、边缘预切换 | 把 `min_detect_count` 无脑改大 |
 | 有候选但不发射 | 真实姿态误差、稳定时长、固件是否消费fire位 | 只降低 `fire_thresh` |

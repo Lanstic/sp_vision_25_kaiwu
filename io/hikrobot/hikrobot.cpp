@@ -8,6 +8,32 @@ using namespace std::chrono_literals;
 
 namespace io
 {
+namespace
+{
+// 单次 GetImageBuffer 超时只说明这次没取到数据；连续多次无数据才结束本次采流并尝试恢复
+constexpr int MAX_CONSECUTIVE_NODATA = 3;
+
+// 取到 SDK 缓冲后由守卫负责归还，异常路径也不会漏掉 MV_CC_FreeImageBuffer
+struct FrameBufferGuard
+{
+  void * handle;
+  MV_FRAME_OUT * frame;
+  bool released = false;
+
+  ~FrameBufferGuard()
+  {
+    if (!released) (void)MV_CC_FreeImageBuffer(handle, frame);
+  }
+
+  unsigned int release()
+  {
+    if (released) return MV_OK;
+    released = true;
+    return MV_CC_FreeImageBuffer(handle, frame);
+  }
+};
+}  // namespace
+
 HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid)
 : exposure_us_(exposure_ms * 1e3), gain_(gain), queue_(1), daemon_quit_(false), vid_(-1), pid_(-1)
 {
@@ -24,8 +50,11 @@ HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid)
 
       if (capturing_) continue;
 
+      // 只有本次确实进入过采流才复位USB；枚举/打开/启动阶段失败盲目复位只会拖慢恢复
+      const bool had_stream = stream_started_;
       capture_stop();
-      reset_usb();
+      if (daemon_quit_) break;
+      if (had_stream) reset_usb();
       capture_start();
     }
 
@@ -55,6 +84,7 @@ void HikRobot::capture_start()
 {
   capturing_ = false;
   capture_quit_ = false;
+  stream_started_ = false;
 
   unsigned int ret;
 
@@ -73,9 +103,11 @@ void HikRobot::capture_start()
   ret = MV_CC_CreateHandle(&handle_, device_list.pDeviceInfo[0]);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_CreateHandle failed: {:#x}", ret);
+    handle_ = nullptr;
     capture_release();
     return;
   }
+  handle_created_ = true;
 
   ret = MV_CC_OpenDevice(handle_);
   if (ret != MV_OK) {
@@ -83,6 +115,7 @@ void HikRobot::capture_start()
     capture_release();
     return;
   }
+  device_opened_ = true;
 
   set_enum_value("BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_CONTINUOUS);
   set_enum_value("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
@@ -97,69 +130,91 @@ void HikRobot::capture_start()
     capture_release();
     return;
   }
+  grabbing_ = true;
+  stream_started_ = true;
+  capturing_ = true;
 
   capture_thread_ = std::thread{[this] {
     tools::logger()->info("HikRobot's capture thread started.");
 
-    capturing_ = true;
-
     MV_FRAME_OUT raw;
-    MV_CC_PIXEL_CONVERT_PARAM cvt_param;
+    int nodata_count = 0;
 
     while (!capture_quit_) {
       std::this_thread::sleep_for(1ms);
+      if (capture_quit_) break;
 
       unsigned int ret;
-      unsigned int nMsec = 100;
+      const unsigned int nMsec = 100;
 
       ret = MV_CC_GetImageBuffer(handle_, &raw, nMsec);
+      if (ret == MV_E_NODATA) {
+        ++nodata_count;
+        if (nodata_count < MAX_CONSECUTIVE_NODATA) continue;
+        tools::logger()->warn(
+          "MV_CC_GetImageBuffer: {} consecutive MV_E_NODATA ({:#x}), restarting capture",
+          nodata_count, ret);
+        break;
+      }
       if (ret != MV_OK) {
         tools::logger()->warn("MV_CC_GetImageBuffer failed: {:#x}", ret);
         break;
       }
+      nodata_count = 0;
 
+      // 时间戳从SDK交还缓冲后开始，不含曝光、设备缓存和USB/网络传输
       auto timestamp = std::chrono::steady_clock::now();
-      cv::Mat img(cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight), CV_8U, raw.pBufAddr);
+      // 成功取到缓冲后立即交给守卫；之后的Mat构造、像素转换或入队异常都会释放它
+      FrameBufferGuard buffer{handle_, &raw};
+      try {
+        cv::Mat img(
+          cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight), CV_8U, raw.pBufAddr);
 
-      cvt_param.nWidth = raw.stFrameInfo.nWidth;
-      cvt_param.nHeight = raw.stFrameInfo.nHeight;
+        const auto & frame_info = raw.stFrameInfo;
+        const auto pixel_type = frame_info.enPixelType;
+        cv::Mat dst_image;
+        const static std::unordered_map<MvGvspPixelType, cv::ColorConversionCodes> type_map = {
+          {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGR2RGB},
+          {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
+          {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
+          {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
+        const auto type_it = type_map.find(pixel_type);
+        if (type_it == type_map.end()) {
+          // 未知像素格式不能抛异常逃出采集线程（会直接 std::terminate）
+          tools::logger()->warn(
+            "Unsupported pixel type: {:#x}", static_cast<unsigned int>(pixel_type));
+          ret = buffer.release();
+          if (ret != MV_OK)
+            tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
+          break;
+        }
+        cv::cvtColor(img, dst_image, type_it->second);
+        // dst_image 拥有转换后的独立数据，入队后可安全归还SDK缓冲
+        queue_.push({dst_image, timestamp});
 
-      cvt_param.pSrcData = raw.pBufAddr;
-      cvt_param.nSrcDataLen = raw.stFrameInfo.nFrameLen;
-      cvt_param.enSrcPixelType = raw.stFrameInfo.enPixelType;
-
-      cvt_param.pDstBuffer = img.data;
-      cvt_param.nDstBufferSize = img.total() * img.elemSize();
-      cvt_param.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
-
-      // ret = MV_CC_ConvertPixelType(handle_, &cvt_param);
-      const auto & frame_info = raw.stFrameInfo;
-      auto pixel_type = frame_info.enPixelType;
-      cv::Mat dst_image;
-      const static std::unordered_map<MvGvspPixelType, cv::ColorConversionCodes> type_map = {
-        {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGR2RGB},
-        {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
-        {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
-        {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
-      const auto type_it = type_map.find(pixel_type);
-      if (type_it == type_map.end()) {
-        // 未知像素格式不能抛异常逃出采集线程（会直接 std::terminate）
-        tools::logger()->warn("Unsupported pixel type: {:#x}", static_cast<unsigned int>(pixel_type));
-        MV_CC_FreeImageBuffer(handle_, &raw);
+        ret = buffer.release();
+        if (ret != MV_OK) {
+          tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
+          break;
+        }
+      } catch (const std::exception & e) {
+        // 转换/构造失败同样先归还SDK缓冲，不能让异常逃出采集线程
+        tools::logger()->warn("Frame processing failed: {}", e.what());
+        ret = buffer.release();
+        if (ret != MV_OK)
+          tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
         break;
-      }
-      cv::cvtColor(img, dst_image, type_it->second);
-      img = dst_image;
-
-      queue_.push({img, timestamp});
-
-      ret = MV_CC_FreeImageBuffer(handle_, &raw);
-      if (ret != MV_OK) {
-        tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
+      } catch (...) {
+        tools::logger()->warn("Frame processing failed with unknown exception");
+        ret = buffer.release();
+        if (ret != MV_OK)
+          tools::logger()->warn("MV_CC_FreeImageBuffer failed: {:#x}", ret);
         break;
       }
     }
 
+    // 断流后清空单槽，避免重连前消费方拿到断流前残留的旧帧
+    queue_.clear();
     capturing_ = false;
     tools::logger()->info("HikRobot's capture thread stopped.");
   }};
@@ -170,26 +225,42 @@ void HikRobot::capture_stop()
   capture_quit_ = true;
   if (capture_thread_.joinable()) capture_thread_.join();
 
+  queue_.clear();
   capture_release();
 }
 
 void HikRobot::capture_release()
 {
-  if (handle_ == nullptr) return;
+  // 只对实际到达的阶段调用SDK，避免打开失败时调用StopGrabbing等无关接口
+  if (handle_ == nullptr) {
+    handle_created_ = false;
+    device_opened_ = false;
+    grabbing_ = false;
+    return;
+  }
 
   unsigned int ret;
 
-  ret = MV_CC_StopGrabbing(handle_);
-  if (ret != MV_OK) tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
+  if (grabbing_) {
+    ret = MV_CC_StopGrabbing(handle_);
+    if (ret != MV_OK) tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
+  }
 
-  ret = MV_CC_CloseDevice(handle_);
-  if (ret != MV_OK) tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
+  if (device_opened_) {
+    ret = MV_CC_CloseDevice(handle_);
+    if (ret != MV_OK) tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
+  }
 
-  ret = MV_CC_DestroyHandle(handle_);
-  if (ret != MV_OK) tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
+  if (handle_created_) {
+    ret = MV_CC_DestroyHandle(handle_);
+    if (ret != MV_OK) tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
+  }
 
-  // 无论各步返回码如何都视为句柄已释放，避免重连时重复使用或泄漏
+  // 各步已经按顺序尽力执行；无论返回码如何都清空阶段位，避免重连复用旧句柄
   handle_ = nullptr;
+  handle_created_ = false;
+  device_opened_ = false;
+  grabbing_ = false;
 }
 
 void HikRobot::set_float_value(const std::string & name, double value)

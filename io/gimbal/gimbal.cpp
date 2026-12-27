@@ -337,6 +337,7 @@ void Gimbal::read_thread()
         std::lock_guard<std::mutex> lock(mutex_);
         last_q_ = attitude;
         state_.valid = true;
+        state_.stamp = receive_time;
         state_.yaw = imu.yaw;
         state_.yaw_vel = imu.yaw_vel;
         state_.pitch = imu.pitch;
@@ -385,6 +386,7 @@ void Gimbal::read_thread()
 
     last_q_ = q;
     state_.valid = true;
+    state_.stamp = t;
     state_.yaw = rx_data_.yaw;
     state_.yaw_vel = rx_data_.yaw_vel;
     state_.pitch = rx_data_.pitch;

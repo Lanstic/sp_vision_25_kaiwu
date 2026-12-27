@@ -42,6 +42,8 @@ public:
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
+  // 最近一次以相机时间构造或 predict(t) 的时间；tracker.track(..., t) 返回的目标携带该帧采集时间
+  std::chrono::steady_clock::time_point frame_time() const { return t_; }
   // 按固定装甲板相位枚举当前旋转车的全部候选装甲板，每项为[x,y,z,angle]
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
 

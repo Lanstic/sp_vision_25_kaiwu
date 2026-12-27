@@ -5,6 +5,8 @@
 #include <cmath>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
+#include <optional>
+#include <string>
 #include <thread>
 
 #include "io/camera.hpp"
@@ -15,6 +17,7 @@
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
+#include "tools/freshness.hpp"
 #include "tools/img_tools.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -28,6 +31,48 @@ using namespace std::chrono_literals;
 // “预测/MPC/搜索/开火门控/0x5A下发”，两级容量为1的队列始终保留最新状态。
 namespace
 {
+constexpr double STATS_INTERVAL_S = 5.0;
+constexpr double DEFAULT_FRAME_TIMEOUT_S = 0.30;
+constexpr double DEFAULT_IMU_TIMEOUT_S = 0.30;
+
+// 规划线程消费的帧快照：即使没有目标也携带该帧采集时间，才能区分“确实无目标”和“没有新帧”
+struct ControlFrame
+{
+  std::optional<auto_aim::Target> target;
+  std::chrono::steady_clock::time_point capture_time{};
+  bool valid = false;
+};
+
+enum class DisplayState
+{
+  no_frame,
+  hold,
+  search,
+  track
+};
+
+const char * display_state_text(DisplayState state)
+{
+  switch (state) {
+    case DisplayState::hold:
+      return "HOLD";
+    case DisplayState::search:
+      return "SEARCH";
+    case DisplayState::track:
+      return "TRACK";
+    case DisplayState::no_frame:
+    default:
+      return "NO FRAME";
+  }
+}
+
+// 相机线程写原始/保留框和板号，规划线程写控制阶段；显示线程只读快照用于叠加
+std::atomic<int> overlay_raw{0};
+std::atomic<int> overlay_kept{0};
+std::atomic<int> overlay_id{-1};
+std::atomic<int> overlay_next{-1};
+std::atomic<DisplayState> overlay_state{DisplayState::no_frame};
+
 struct StageStats
 {
   double sum_ms = 0.0;
@@ -74,6 +119,12 @@ int main(int argc, char * argv[])
     (config["display_hz"] && config["display_hz"].as<double>() >= 1.0)
       ? config["display_hz"].as<double>()
       : 30.0;
+  auto read_timeout = [&config](const std::string & key, double fallback) {
+    if (!config[key]) return fallback;
+    return tools::valid_timeout_or(config[key].as<double>(), fallback);
+  };
+  const double frame_timeout_s = read_timeout("frame_timeout_s", DEFAULT_FRAME_TIMEOUT_S);
+  const double imu_timeout_s = read_timeout("imu_timeout_s", DEFAULT_IMU_TIMEOUT_S);
 
   auto_aim::YOLO yolo(config_path, debug_display);
   auto_aim::Solver solver(config_path);
@@ -89,8 +140,9 @@ int main(int argc, char * argv[])
   const double auto_fire_hold_time =
     config["auto_fire_hold_time"] ? config["auto_fire_hold_time"].as<double>() : 0.12;
 
-  tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
-  target_queue.push(std::nullopt);
+  // 容量1覆盖写入；没有有效帧时为空快照，而不是伪装成“当前帧无目标”
+  tools::ThreadSafeQueue<ControlFrame, true> target_queue(1);
+  target_queue.push(ControlFrame{});
 
   std::atomic<bool> quit = false;
   auto plan_thread = std::thread([&]() {
@@ -103,18 +155,73 @@ int main(int argc, char * argv[])
     bool fire_target_valid = false;
     auto_aim::ArmorName fire_target_name = auto_aim::ArmorName::not_armor;
     auto_aim::ArmorType fire_target_type = auto_aim::ArmorType::small;
+    bool gate_blocked = false;
+    int last_gate_reason = 0;
+    std::chrono::steady_clock::time_point last_gate_log{};
 
     while (!quit) {
-      auto target = target_queue.front();
+      // 读的是容量1的最新帧快照；没有新帧时采集时间不变，年龄会继续增长
+      auto frame = target_queue.front();
       auto gs = gimbal.state();
       auto now = std::chrono::steady_clock::now();
 
-      // 首帧姿态到达前禁止任何角度控制，避免把默认的0rad当成当前位置导致开机低头
-      if (!gs.valid) {
+      const bool has_frame =
+        frame.valid && frame.capture_time.time_since_epoch().count() != 0;
+      const auto frame_health =
+        tools::input_freshness(has_frame, frame.capture_time, now, frame_timeout_s);
+      const bool has_imu = gs.valid && gs.stamp.time_since_epoch().count() != 0;
+      const auto imu_health =
+        tools::input_freshness(has_imu, gs.stamp, now, imu_timeout_s);
+
+      // 无首帧、无新帧、帧过期或无有效/实时IMU时禁止角度与开火控制，避免继续使用旧目标
+      if (!frame_health.fresh || !imu_health.fresh) {
+        overlay_state.store(DisplayState::no_frame);
+        fire_wait_active = false;
+        fire_target_valid = false;
+        searcher.reset();
+        if (!gate_blocked) {
+          (void)planner.plan(std::optional<auto_aim::Target>{}, gs.bullet_speed);
+        }
         gimbal.send(false, false, 0, 0, 0, 0, 0, 0, false);
+
+        int reason_code = 0;
+        const char * reason = "";
+        if (!has_frame) {
+          reason_code = 1;
+          reason = "no processed frame yet";
+        } else if (!frame_health.fresh) {
+          reason_code = 2;
+          reason = "frame too old or timestamp unstable";
+        } else if (!has_imu) {
+          reason_code = 3;
+          reason = "no valid IMU yet";
+        } else {
+          reason_code = 4;
+          reason = "IMU telemetry too old or timestamp unstable";
+        }
+        if (
+          reason_code != last_gate_reason ||
+          std::chrono::duration<double>(now - last_gate_log).count() >= 1.0)
+        {
+          tools::logger()->debug(
+            "auto aim gate closed: {} (frame_age={:.1f}ms, imu_age={:.1f}ms)", reason,
+            frame_health.age_ms, imu_health.age_ms);
+          last_gate_reason = reason_code;
+          last_gate_log = now;
+        }
+        gate_blocked = true;
         std::this_thread::sleep_for(10ms);
         continue;
       }
+      if (gate_blocked) {
+        tools::logger()->debug(
+          "auto aim gate open: frame_age={:.1f}ms imu_age={:.1f}ms", frame_health.age_ms,
+          imu_health.age_ms);
+        gate_blocked = false;
+        last_gate_reason = 0;
+      }
+
+      auto target = frame.target;
 
       bool target_changed = false;
       if (target.has_value()) {
@@ -135,11 +242,16 @@ int main(int argc, char * argv[])
         plan_stats.add(elapsed_ms(plan_begin, std::chrono::steady_clock::now()));
       }
 
-      if (plan.control) {
+      const bool planner_control = plan.control;
+      if (planner_control) {
         searcher.observe_target(plan, now);
+        overlay_state.store(DisplayState::track);
       } else {
-        // 目标短暂丢失时保持最后姿态，超时后执行 fire=false 的先抬头再整圈 W 型搜索
+        // 帧和IMU均新鲜但暂无有效规划：先保持，超时后执行 fire=false 的整圈+正弦搜索
         plan = searcher.search(now, gs.yaw, gs.pitch);
+        overlay_state.store(
+          searcher.phase() == auto_aim::SearcherPhase::SEARCH ? DisplayState::search :
+                                                               DisplayState::hold);
       }
 
       const bool fire_candidate = plan.control && plan.fire && target.has_value();
@@ -211,7 +323,7 @@ int main(int argc, char * argv[])
       plotter.plot(data);
 
       const auto plan_loop_now = std::chrono::steady_clock::now();
-      if (std::chrono::duration<double>(plan_loop_now - last_plan_stats).count() >= 2.0) {
+      if (std::chrono::duration<double>(plan_loop_now - last_plan_stats).count() >= STATS_INTERVAL_S) {
         tools::logger()->debug(
           "planner stats: calls={} avg={:.2f}ms max={:.2f}ms", plan_stats.count,
           plan_stats.count > 0 ? plan_stats.sum_ms / plan_stats.count : 0.0, plan_stats.max_ms);
@@ -223,13 +335,18 @@ int main(int argc, char * argv[])
     }
   });
 
+  if (debug_display) {
+    // 可拖动缩放的重投影窗口；处理图仍是0.5倍显示图，不宣称提高算法分辨率
+    cv::namedWindow("reprojection", cv::WINDOW_NORMAL);
+  }
+
   cv::Mat img;
   std::chrono::steady_clock::time_point t;
 
   auto last_camera_stats = std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point last_display{};
-  StageStats camera_read_stats, gimbal_q_stats, detect_stats, track_stats, draw_stats,
-    display_stats;
+  StageStats camera_read_stats, gimbal_q_stats, detect_stats, track_stats, age_stats, draw_stats,
+    display_stats, ui_stats;
 
   while (!exiter.exit()) {
     const auto stage_begin = std::chrono::steady_clock::now();
@@ -244,12 +361,24 @@ int main(int argc, char * argv[])
     auto armors = yolo.detect(img);
     const auto after_detect = std::chrono::steady_clock::now();
     detect_stats.add(elapsed_ms(before_detect, after_detect));
+    const int raw_count = static_cast<int>(armors.size());
     auto targets = tracker.track(armors, t);
-    track_stats.add(elapsed_ms(after_detect, std::chrono::steady_clock::now()));
-    if (!targets.empty())
-      target_queue.push(targets.front());
-    else
-      target_queue.push(std::nullopt);
+    const auto after_track = std::chrono::steady_clock::now();
+    track_stats.add(elapsed_ms(after_detect, after_track));
+    // age从SDK交还图像的相机采集时间算起，包含排队、检测与跟踪处理
+    age_stats.add(elapsed_ms(t, after_track));
+    overlay_raw.store(raw_count);
+    overlay_kept.store(static_cast<int>(armors.size()));
+    if (targets.empty()) {
+      overlay_id.store(-1);
+      overlay_next.store(-1);
+    }
+
+    ControlFrame frame;
+    frame.capture_time = t;
+    frame.valid = true;
+    if (!targets.empty()) frame.target = targets.front();
+    target_queue.push(frame);
 
     const auto draw_begin = std::chrono::steady_clock::now();
     const bool display_due =
@@ -257,11 +386,18 @@ int main(int argc, char * argv[])
       (last_display.time_since_epoch().count() == 0 ||
        std::chrono::duration<double>(draw_begin - last_display).count() >= 1.0 / display_hz);
 
-    if (!targets.empty() && display_due) {
+    if (display_due && !targets.empty()) {
       auto target = targets.front();
 
       // 当前帧target更新后，仅在实际绘制帧做重投影调试框
       std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
+      const int armor_count = static_cast<int>(armor_xyza_list.size());
+      int current_id = target.last_id;
+      if (current_id < 0 || current_id >= armor_count) current_id = armor_count > 0 ? 0 : -1;
+      overlay_id.store(current_id);
+      overlay_next.store(
+        current_id >= 0 ? (current_id + 1) % armor_count : -1);
+
       for (const Eigen::Vector4d & xyza : armor_xyza_list) {
         auto image_points =
           solver.reproject_armor(xyza.head(3), xyza[3], target.armor_type, target.name);
@@ -276,18 +412,41 @@ int main(int argc, char * argv[])
     draw_stats.add(elapsed_ms(draw_begin, std::chrono::steady_clock::now()));
 
     if (display_due) {
+      if (targets.empty()) {
+        overlay_id.store(-1);
+        overlay_next.store(-1);
+      }
+
+      // 叠加状态来自规划线程的门控/搜索阶段，raw/kept/id/next来自本帧检测与目标
+      const std::string lines[3] = {
+        display_state_text(overlay_state.load()),
+        fmt::format("raw={} kept={}", overlay_raw.load(), overlay_kept.load()),
+        fmt::format("id={} next={}", overlay_id.load(), overlay_next.load())};
+      for (int row = 0; row < 3; ++row) {
+        const cv::Point org(12, 32 + 30 * row);
+        cv::putText(
+          img, lines[row], org, cv::FONT_HERSHEY_SIMPLEX, 0.72, cv::Scalar(0, 0, 0), 4,
+          cv::LINE_AA);
+        cv::putText(
+          img, lines[row], org, cv::FONT_HERSHEY_SIMPLEX, 0.72, cv::Scalar(255, 255, 255), 2,
+          cv::LINE_AA);
+      }
+
       // 窗口按display_hz限频，waitKey也只在这时泵事件，避免每帧同步刷新阻塞采集主循环
       const auto display_begin = std::chrono::steady_clock::now();
-      cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
+      cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸，窗口可再缩放
       cv::imshow("reprojection", img);
       auto key = cv::waitKey(1);
       display_stats.add(elapsed_ms(display_begin, std::chrono::steady_clock::now()));
+      ui_stats.add(elapsed_ms(draw_begin, std::chrono::steady_clock::now()));
       last_display = std::chrono::steady_clock::now();
       if (key == 'q') break;
     }
 
     const auto loop_end = std::chrono::steady_clock::now();
-    if (std::chrono::duration<double>(loop_end - last_camera_stats).count() >= 2.0) {
+    const double stats_elapsed_s =
+      std::chrono::duration<double>(loop_end - last_camera_stats).count();
+    if (stats_elapsed_s >= STATS_INTERVAL_S) {
       tools::logger()->debug(
         "camera stats: frames={} camera.read avg={:.2f}/max={:.2f}ms gimbal.q avg={:.2f}/max={:.2f}ms "
         "yolo.detect avg={:.2f}/max={:.2f}ms tracker.track avg={:.2f}/max={:.2f}ms "
@@ -302,12 +461,19 @@ int main(int argc, char * argv[])
         draw_stats.count ? draw_stats.sum_ms / draw_stats.count : 0.0, draw_stats.max_ms,
         display_stats.count ? display_stats.sum_ms / display_stats.count : 0.0,
         display_stats.max_ms);
+      tools::logger()->debug(
+        "camera diagnostics: fps={:.1f} age avg={:.2f}/max={:.2f}ms ui avg={:.2f}/max={:.2f}ms",
+        camera_read_stats.count / stats_elapsed_s,
+        age_stats.count ? age_stats.sum_ms / age_stats.count : 0.0, age_stats.max_ms,
+        ui_stats.count ? ui_stats.sum_ms / ui_stats.count : 0.0, ui_stats.max_ms);
       camera_read_stats = StageStats{};
       gimbal_q_stats = StageStats{};
       detect_stats = StageStats{};
       track_stats = StageStats{};
+      age_stats = StageStats{};
       draw_stats = StageStats{};
       display_stats = StageStats{};
+      ui_stats = StageStats{};
       last_camera_stats = loop_end;
     }
   }

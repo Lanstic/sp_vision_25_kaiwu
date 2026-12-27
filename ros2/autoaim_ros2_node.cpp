@@ -28,6 +28,7 @@
 #include "tasks/auto_aim/target.hpp"
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
+#include "tools/freshness.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/yaml.hpp"
 
@@ -91,6 +92,9 @@ public:
     if (yaml["auto_fire_hold_time"]) {
       auto_fire_hold_time_ = yaml["auto_fire_hold_time"].as<double>();
     }
+
+    // 与调试入口共用同一份YAML搜索等待配置，不能再用与配置脱钩的默认实例
+    searcher_ = auto_aim::Searcher(config_path_);
 
     solver_ = std::make_unique<auto_aim::Solver>(config_path_);
     tracker_ = std::make_unique<auto_aim::Tracker>(config_path_, *solver_);
@@ -156,7 +160,9 @@ public:
     cv::Mat img;
     Clock::time_point t;
     bool was_enabled = false;
-    Clock::time_point last_process_end{};
+    // 节流依据上一处理周期“过滤后是否完全没有框”，冷却从处理开始计时
+    Clock::time_point last_process_start{};
+    bool throttle_next = false;
     while (rclcpp::ok() && !quit_.load()) {
       const auto loop_now = Clock::now();
       const bool enabled = effectiveEnabled(loop_now);
@@ -164,12 +170,18 @@ public:
         // Do not run camera capture/YOLO/Tracker while autoaim is gated off.
         // This saves ~1.5 CPU cores on the Jetson so navigation keeps its
         // timing budget during patrol.
+        throttle_next = false;
+        last_process_start = {};
         if (was_enabled) {
           std::lock_guard<std::mutex> lock(target_mutex_);
           latest_raw_detections_ = 0;
           latest_detections_ = 0;
           latest_tracker_state_ = "disabled";
           latest_frame_time_ = loop_now;
+          has_frame_ = false;
+          latest_frame_stamp_ = {};
+          latest_pre_detect_ms_ = 0.0;
+          latest_detect_ms_ = 0.0;
           has_target_ = false;
           latest_target_.reset();
         }
@@ -180,28 +192,30 @@ public:
         continue;
       }
       was_enabled = true;
-      // While searching with no target, throttle detection to keep CPU headroom
-      // for navigation; once a target appears run at full camera rate.
-      bool had_target = false;
+      // 仅当上一帧过滤后完全无框时按search_detect_hz限频；有框（含候选确认）跑满帧率。
+      if (
+        throttle_next && search_detect_hz_ > 0.0 &&
+        last_process_start.time_since_epoch().count() != 0)
       {
-        std::lock_guard<std::mutex> lock(target_mutex_);
-        had_target = has_target_;
-      }
-      if (!had_target && search_detect_hz_ > 0.0 && last_process_end.time_since_epoch().count() != 0) {
-        const auto next_due = last_process_end +
+        const auto next_due = last_process_start +
           std::chrono::duration_cast<Clock::duration>(
             std::chrono::duration<double>(1.0 / search_detect_hz_));
         if (Clock::now() < next_due) {
           std::this_thread::sleep_until(next_due);
         }
       }
+      const auto cycle_start = Clock::now();
       Eigen::Quaterniond q;
       if (use_video_) {
         if (!readVideoFrame(img, t)) {
+          throttle_next = false;
+          last_process_start = {};
           {
             std::lock_guard<std::mutex> lock(target_mutex_);
             latest_detections_ = 0;
             latest_tracker_state_ = "lost";
+            has_frame_ = false;
+            latest_frame_stamp_ = {};
             has_target_ = false;
             latest_target_.reset();
           }
@@ -220,9 +234,17 @@ public:
       if (!rclcpp::ok() || quit_.load()) break;
 
       solver_->set_R_gimbal2world(q);
+      // t是相机采集时间；pre_detect_ms表示取回图像到YOLO开始前的延迟
+      const auto detect_begin = Clock::now();
+      const double pre_detect_ms =
+        std::chrono::duration<double, std::milli>(detect_begin - t).count();
       auto armors = yolo_->detect(img);
+      const auto detect_end = Clock::now();
+      const double detect_ms = std::chrono::duration<double, std::milli>(detect_end - detect_begin).count();
       const size_t raw_detections = armors.size();
       auto targets = tracker_->track(armors, t);
+      // tracker在原地按阵营过滤了armors；剩下的就是过滤后保留的框数
+      const size_t kept_detections = armors.size();
 
       if (!snapshot_prefix_.empty()) {
         const auto now_snap = Clock::now();
@@ -236,28 +258,33 @@ public:
           cv::imwrite(path, img);
           RCLCPP_INFO(
             this->get_logger(), "snapshot saved: %s (armors=%zu)", path.c_str(),
-            armors.size());
+            kept_detections);
         }
       }
 
-      const auto now = Clock::now();
-      std::lock_guard<std::mutex> lock(target_mutex_);
-      latest_raw_detections_ = raw_detections;
-      latest_detections_ = armors.size();
-      latest_tracker_state_ = tracker_->state();
-      latest_frame_time_ = now;
-      if (!targets.empty()) {
-        latest_target_ = targets.front();
-        latest_target_time_ = now;
-        has_target_ = true;
-      } else {
-        latest_target_.reset();
-        has_target_ = false;
+      const auto processed_at = Clock::now();
+      {
+        std::lock_guard<std::mutex> lock(target_mutex_);
+        latest_raw_detections_ = raw_detections;
+        latest_detections_ = kept_detections;
+        latest_tracker_state_ = tracker_->state();
+        latest_frame_time_ = processed_at;
+        latest_frame_stamp_ = t;
+        has_frame_ = true;
+        latest_pre_detect_ms_ = pre_detect_ms;
+        latest_detect_ms_ = detect_ms;
+        if (!targets.empty()) {
+          latest_target_ = targets.front();
+          latest_target_time_ = t;
+          has_target_ = true;
+        } else {
+          latest_target_.reset();
+          has_target_ = false;
+        }
       }
       camera_frames_++;
-      if (targets.empty()) {
-        last_process_end = Clock::now();
-      }
+      last_process_start = cycle_start;
+      throttle_next = kept_detections == 0;
     }
   }
 
@@ -440,8 +467,9 @@ private:
       RCLCPP_INFO(this->get_logger(), "autoaim active -> %s", enabled ? "true" : "false");
       fire_wait_active_ = false;
       if (!enabled) {
-        searcher_ = auto_aim::Searcher{};
+        searcher_.reset();
         (void)planner_->plan(std::optional<auto_aim::Target>{}, bullet_speed_);
+        inputs_were_fresh_ = false;
       }
     }
 
@@ -459,23 +487,30 @@ private:
       yaw = gimbal_yaw_;
       pitch = gimbal_pitch_;
     }
-    // Do not command the gimbal using stale telemetry.
-    if (!gimbal_valid) {
-      gimbal_valid = false;
-    }
 
     std::optional<auto_aim::Target> target;
     size_t detections = 0;
     size_t raw_detections = 0;
     std::string tracker_state = "unknown";
+    double pre_detect_ms = 0.0;
+    double detect_ms = 0.0;
+    double frame_age_ms = -1.0;
+    bool frame_fresh = false;
     {
       std::lock_guard<std::mutex> lock(target_mutex_);
       raw_detections = latest_raw_detections_;
       detections = latest_detections_;
       tracker_state = latest_tracker_state_;
-      if (has_target_ && latest_target_.has_value() &&
-        std::chrono::duration<double>(now - latest_target_time_).count() <= target_timeout_s_)
-      {
+      pre_detect_ms = latest_pre_detect_ms_;
+      detect_ms = latest_detect_ms_;
+      if (has_frame_) {
+        // frame_age按相机采集时间计算，处理完成时间不能代表图像有多旧
+        const auto health = tools::input_freshness(
+          true, latest_frame_stamp_, now, target_timeout_s_);
+        frame_age_ms = health.age_ms;
+        frame_fresh = health.fresh;
+      }
+      if (frame_fresh && has_target_ && latest_target_.has_value()) {
         target = latest_target_;
       }
     }
@@ -483,15 +518,21 @@ private:
     auto_aim::Plan plan{};
     bool engaged = false;
     bool planner_control = false;
-    bool target_present = target.has_value();
+    bool target_present = false;
     bool search_active = false;
     bool fire_candidate = false;
     bool aligned = false;
+    bool candidate = false;
+    bool hold = false;
     double yaw_error = 0.0;
     double pitch_error = 0.0;
+    std::string search_phase = "IDLE";
+    const bool inputs_ready = enabled && gimbal_valid && frame_fresh;
+    candidate = inputs_ready && tracker_state == "detecting";
 
     if (enabled) {
-      if (gimbal_valid) {
+      if (inputs_ready) {
+        target_present = target.has_value();
         if (target_present) {
           plan = planner_->plan(*target, bullet_speed_);
           planner_control = plan.control;
@@ -499,13 +540,19 @@ private:
             searcher_.observe_target(plan, now);
           }
         } else {
-          // Reset planner's locked armor id while no target is present.
+          // Reset planner's locked armor id while frame is fresh but no target is present.
           (void)planner_->plan(std::optional<auto_aim::Target>{}, bullet_speed_);
         }
 
         if (!plan.control) {
           plan = searcher_.search(now, yaw, pitch);
           search_active = true;
+          if (searcher_.phase() == auto_aim::SearcherPhase::SEARCH) {
+            search_phase = "SEARCH";
+          } else {
+            search_phase = "HOLD";
+            hold = true;
+          }
         }
 
         // Firing/friction-wheel control is explicitly disabled in this node.
@@ -537,6 +584,16 @@ private:
         }
 
         engaged = target_present && planner_control;
+      } else {
+        // 使能中但无新鲜帧或无有效云台遥测：禁止控制、不发新的位置指令、复位等待和搜索
+        fire_wait_active_ = false;
+        searcher_.reset();
+        if (inputs_were_fresh_) {
+          (void)planner_->plan(std::optional<auto_aim::Target>{}, bullet_speed_);
+        }
+        plan.control = false;
+        plan.fire = false;
+        plan.fric_on = false;
       }
     } else {
       plan.control = false;
@@ -545,6 +602,7 @@ private:
       fire_wait_active_ = false;
       search_active = false;
     }
+    inputs_were_fresh_ = inputs_ready;
 
     std_msgs::msg::Bool engaged_msg;
     engaged_msg.data = engaged;
@@ -569,6 +627,14 @@ private:
       status["tracker_state"] = tracker_state;
       status["raw_detections"] = raw_detections;
       status["detections"] = detections;
+      status["frame_age_ms"] = frame_age_ms;
+      status["frame_timeout_ms"] = target_timeout_s_ * 1000.0;
+      status["frame_fresh"] = frame_fresh;
+      status["pre_detect_ms"] = pre_detect_ms;
+      status["detect_ms"] = detect_ms;
+      status["candidate"] = candidate;
+      status["hold"] = hold;
+      status["search_phase"] = search_phase;
       status["camera_frames"] = camera_frames_.load();
       status["control"] = plan.control;
       status["search_active"] = search_active;
@@ -637,6 +703,11 @@ private:
   std::optional<auto_aim::Target> latest_target_;
   Clock::time_point latest_target_time_{};
   Clock::time_point latest_frame_time_{};
+  // 最新处理帧的相机采集时间及其预检测/检测耗时；没有已处理帧时has_frame_为false
+  bool has_frame_ = false;
+  Clock::time_point latest_frame_stamp_{};
+  double latest_pre_detect_ms_ = 0.0;
+  double latest_detect_ms_ = 0.0;
   size_t latest_raw_detections_ = 0;
   size_t latest_detections_ = 0;
   std::string latest_tracker_state_ = "lost";
@@ -655,6 +726,8 @@ private:
   bool fire_wait_active_ = false;
   Clock::time_point fire_wait_start_{};
   Clock::time_point last_status_time_{};
+  // 上一tick是否在新鲜帧且云台遥测有效时实际执行了规划/搜索，用于复位规划器暂存目标
+  bool inputs_were_fresh_ = false;
   std::atomic<bool> quit_{false};
 
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;

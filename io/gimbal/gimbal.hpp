@@ -57,6 +57,8 @@ struct GimbalState
 {
   // 收到下位机第一帧有效姿态遥测后才置true，防止启动时把全0状态当成真实目标姿态下发
   bool valid = false;
+  // 最近一次有效IMU遥测的本机接收时间；消费方需据此判断遥测是否仍新鲜，valid本身不会因断流变false
+  std::chrono::steady_clock::time_point stamp{};
   // 下位机回传的云台绝对角与角速度，角度单位为rad，速度单位为rad/s
   float yaw;
   float yaw_vel;

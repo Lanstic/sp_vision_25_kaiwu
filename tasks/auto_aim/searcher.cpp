@@ -36,11 +36,30 @@ Searcher::Searcher(const std::string & config_path)
   }
 }
 
+void Searcher::reset()
+{
+  searching_ = false;
+  has_missing_since_ = false;
+  in_missing_flow_ = false;
+  base_yaw_ = 0.0;
+  base_pitch_ = 0.0;
+  missing_since_ = {};
+  search_start_ = {};
+}
+
+SearcherPhase Searcher::phase() const
+{
+  if (searching_) return SearcherPhase::SEARCH;
+  if (!in_missing_flow_) return SearcherPhase::IDLE;
+  return SearcherPhase::HOLD;
+}
+
 void Searcher::observe_target(const Plan & plan, std::chrono::steady_clock::time_point now)
 {
   if (!plan.control) return;
 
   searching_ = false;
+  in_missing_flow_ = false;
   has_missing_since_ = true;
   missing_since_ = now;
   base_yaw_ = plan.yaw;
@@ -55,6 +74,7 @@ Plan Searcher::search(
   }
 
   const double missing_time = tools::delta_time(now, missing_since_);
+  in_missing_flow_ = true;
   if (!searching_ && missing_time < search_delay_s_) {
     return hold_plan(current_yaw, current_pitch);
   }

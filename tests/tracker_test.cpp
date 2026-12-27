@@ -109,6 +109,51 @@ int main()
     CHECK(targets.front().name == auto_aim::ArmorName::one);
   }
 
+  // 场景1b：20/33/100/130 ms帧间隔下主目标与备选同帧可见12帧后只留备选；
+  // 主目标消失后的首个可处理帧立即接管并持续返回非空，接管延迟等于一个帧间隔且不进入Searcher。
+  for (const int interval_ms : {20, 33, 100, 130}) {
+    auto_aim::Tracker tracker(CONFIG_PATH, solver);
+    auto t = t0;
+    for (int i = 0; i < 12; ++i) {
+      t += std::chrono::milliseconds(interval_ms);
+      std::list<auto_aim::Armor> both{armor_three(), armor_one()};
+      auto out = tracker.track(both, t);
+      CHECK(!out.empty());
+      CHECK(out.front().name == auto_aim::ArmorName::three);
+    }
+    CHECK(tracker.state() == "tracking");
+    const auto last_primary_frame = t;
+
+    int takeover_frames = 0;
+    int search_calls = 0;
+    for (int i = 0; i < 20; ++i) {
+      t += std::chrono::milliseconds(interval_ms);
+      std::list<auto_aim::Armor> only_one{armor_one()};
+      auto out = tracker.track(only_one, t);
+      if (!out.empty()) {
+        CHECK(out.front().name == auto_aim::ArmorName::one);
+        takeover_frames = i + 1;
+        break;
+      }
+      auto_aim::Plan plan = auto_aim::Searcher(CONFIG_PATH).search(t, 0.0, 0.0);
+      CHECK(plan.control);
+      ++search_calls;
+    }
+    CHECK(takeover_frames == 1);
+    CHECK(search_calls == 0);
+    CHECK(t - last_primary_frame == std::chrono::milliseconds(interval_ms));
+    CHECK(tracker.state() == "tracking");
+
+    // 接管后备选持续存在，不因总时长超过报告搜索等待2s而回落丢失/搜索。
+    for (int i = 0; i < 20; ++i) {
+      t += std::chrono::milliseconds(interval_ms);
+      std::list<auto_aim::Armor> only_one{armor_one()};
+      auto out = tracker.track(only_one, t);
+      CHECK(!out.empty());
+      CHECK(out.front().name == auto_aim::ArmorName::one);
+    }
+  }
+
   // 场景2：原目标消失且无任何其他目标时，才进入 temp_lost 并返回空；超阈值后回到 lost 可重锁。
   {
     auto_aim::Tracker tracker(CONFIG_PATH, solver);

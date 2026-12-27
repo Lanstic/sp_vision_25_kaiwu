@@ -90,6 +90,22 @@ target_sources(searcher_test PRIVATE tasks/auto_aim/searcher.cpp)
 target_link_libraries(searcher_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
 add_test(NAME searcher_test COMMAND searcher_test)
 
+# 单槽队列覆盖与断流清理：仅依赖标准库
+add_executable(camera_queue_test tests/camera_queue_test.cpp)
+add_test(NAME camera_queue_test COMMAND camera_queue_test)
+
+# 控制输入时效判定：仅依赖标准库
+add_executable(freshness_test tests/freshness_test.cpp)
+add_test(NAME freshness_test COMMAND freshness_test)
+
+# 海康取流恢复：Linux下用假的MVS SDK/libusb替代真实硬件库，驱动真实HikRobot实现
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(hikrobot_recovery_test tests/hikrobot_recovery_test.cpp io/hikrobot/hikrobot.cpp)
+  target_include_directories(hikrobot_recovery_test PRIVATE io/hikrobot/include)
+  target_link_libraries(hikrobot_recovery_test ${OpenCV_LIBS} fmt::fmt spdlog::spdlog)
+  add_test(NAME hikrobot_recovery_test COMMAND hikrobot_recovery_test)
+endif()
+
 # 多目标缺失接管测试：仅依赖算法库与临时YAML，不依赖硬件
 add_executable(tracker_test tests/tracker_test.cpp)
 target_link_libraries(tracker_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)

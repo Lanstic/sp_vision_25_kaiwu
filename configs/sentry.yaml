@@ -62,6 +62,16 @@ min_detect_count: 5
 max_temp_lost_count: 25
 outpost_max_temp_lost_count: 75
 
+#####-----Searcher主动搜索-----#####
+# 目标丢失后先保持当前指向的等待时间，单位s；期间不转圈不点头，给旋转目标换板、备选确认留时间。
+# 上线策略已确认为2.0s（与standard3和代码缺省一致）；调小更积极但可能提前触发整圈搜索。
+search_delay_s: 2.0
+
+#####-----控制输入时效（auto_aim_debug_mpc）-----#####
+# 相机帧从SDK交还后超过该年龄，或IMU遥测超过该年龄，即禁止角度/开火控制并复位等待与搜索；单位s。
+frame_timeout_s: 0.30
+imu_timeout_s: 0.30
+
 #####-----aimer参数-----#####
 yaw_offset: -0.8 # degree -2.5
 pitch_offset: -1  # degree 2
