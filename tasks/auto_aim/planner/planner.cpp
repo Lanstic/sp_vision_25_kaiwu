@@ -76,9 +76,7 @@ Eigen::Vector4d Planner::debug_xyza() const
 Plan Planner::plan(Target target, double bullet_speed)
 {
   // 0. Check bullet speed
-  if (bullet_speed < 10 || bullet_speed > 25) {
-    bullet_speed = 22;
-  }
+  bullet_speed = normalize_bullet_speed(bullet_speed);
 
   // 规划副本先收缩不可信的微小速度，静止目标不会被 EKF 噪声持续外推
   target.damp_planning_velocity(

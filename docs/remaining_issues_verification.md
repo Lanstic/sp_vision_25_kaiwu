@@ -109,3 +109,35 @@ PyYAML解析两份配置成功：`telemetry_log=True`、`telemetry_log_dir='logs
 - 编写并验证时Jetson `192.168.123.50` SSH连接超时，未能在目标机重新编译或运行CTest；`auto_aim_debug_mpc` 的整机编译/链接、两个CSV的真实每帧/规划行数、异步写入开销和PlotJuggler软件实际导入显示均未实测。不能把纯记录器测试通过写成整机日志功能已在真机生效。
 - 按“不发射/不接管实车”的约束没有运行 `auto_aim_debug_mpc`：启动它会打开云台串口并可能使能摩擦轮/开火。因此本记录不包含真实运行产生的CSV样本、带负载帧率/帧龄、断流、IMU中断、下位机保持/制动或发射验证。
 - 日志字段来源和单位来自源码审查及单元测试的表头/格式化；正式分析前仍需目标机重新编译并跑一次架空、清膛、确认不会发射的短时调试运行，检查启动路径、行数、`written/dropped`、两文件`t_s`对齐和数值单位。
+
+### 7.4 首轮独立review发现修复与复测（2026-12-27）
+
+首轮`logging-reviewer`只读审查确认了2项中等、3项低风险问题。7.2/7.3保留首轮基线；落盘统计口径和测试以本节为准。
+
+- **落盘统计（中）**：`rows_written`改为只在`flush`成功后提交，最后尾批还要求`close`成功；写、flush、close失败或写线程异常时，已进缓冲但未提交的`pending_flush`、当前批剩余（含失败行）和队列剩余全部计入`rows_dropped`，停止接收并置`write_failed`，退出日志不显示`saved`。构造/open失败仍不计已接受记录。
+- **异常隔离（中）**：调试入口的相机17列和规划47列（含NO FRAME）改用栈上`std::array<double,N>`，使用新增的`record(const double*, size_t) noexcept`；Eigen/字符串读取、列构造和入队分配均受对应记录器的try/catch保护，失败告警并停用该文件，控制循环继续。启动时创建列名/记录器的`bad_alloc`也只关闭对应日志。
+- **时间轴回归（低）**：规划线程恢复独立的`runtime_t0=steady_clock::now()`，旧UDP `data["t"]`、`last_plan_stats`和统计窗口不再从更早的CSV `telemetry_epoch`起算；该钟仅用于CSV。
+- **有效弹速（低）**：`auto_aim::normalize_bullet_speed`成为Planner与调试入口共用的唯一规则（小于10或大于25改22，范围内及NaN原样）。有目标调用Planner时记录实际传入的规范化值；未调用真实目标规划的HOLD/SEARCH/NO FRAME记0。`docs/sentry_autoaim_modules_and_parameters.md`4.9同步更新列义、统计口径、异常隔离和低开销说明。
+- **确定性测试（低）**：新增仅测试目标启用的`TELEMETRY_CSV_TEST_HOOKS`事件钩子，在真实write/flush/close前注入位错误或异常，并用条件变量把写线程停在第一次取队列前。容量1突发现在精确断言5次提交为`written=1,dropped=4`、文件为表头加1行；不再把调度导致的`dropped>0`当必然。另覆盖栈数组/指针接口、空指针和错误计数、容量0、`disable()`后拒绝、写到第2行失败、首次flush失败、最终close失败、写线程异常；所有失败用例断言守恒且不误报成功。
+
+本机在批准后的改动上实测（Windows，g++ 15.2.0；测试目标需`-DTELEMETRY_CSV_TEST_HOOKS=1`，生产记录器另以不带宏的O2编译通过）：
+
+```text
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -g -pthread -DTELEMETRY_CSV_TEST_HOOKS=1 -I. tests/telemetry_csv_test.cpp tools/telemetry_csv.cpp -o /tmp/telemetry_csv_test && /tmp/telemetry_csv_test
+write failure: written=0 dropped=3 calls=2
+flush failure: written=0 dropped=4
+close failure: written=0 dropped=4 calls=1
+writer exception: written=0 dropped=4 calls=2
+telemetry_csv_test passed
+
+g++ -std=c++17 -Wall -Wextra -Werror -O1 -g -D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS -pthread -DTELEMETRY_CSV_TEST_HOOKS=1 -I. tests/telemetry_csv_test.cpp tools/telemetry_csv.cpp -o /tmp/telemetry_csv_test_dbg && /tmp/telemetry_csv_test_dbg
+write failure: written=0 dropped=3 calls=2
+flush failure: written=0 dropped=4
+close failure: written=0 dropped=4 calls=1
+writer exception: written=0 dropped=4 calls=2
+telemetry_csv_test passed
+```
+
+O2版本又连续重复5次，5次退出码均为0，四项故障统计逐次一致且均输出`passed`；调试迭代器版本退出码0。close失败用例允许“本批此前已周期flush提交”或“仍为尾批而全部转入dropped”两种合法时序，只断言失败被置位且`written+dropped==4`；本机共7次实测（首次O2、调试版、O2五次重复）均为后者。`git diff --check`通过。
+
+**未验证边界**：再次尝试`ping` Jetson `192.168.123.50`超时，SSH 22端口`Connection timed out`，因此仍未能整机编译/链接或跑CTest，也没有真实CSV重导入。Windows本机g++探测整机入口停在缺少`fmt/core.h`等第三方依赖，未完成入口编译；静态核对三处`put`构造：NO FRAME为36个固定字段+11项EKF循环、正常控制为32个固定字段+4项目标标识分支+11项EKF、相机为17个固定字段，顺序与表头一致。该静态核对不等同于整机编译，真实运行仍需按7.3的安全前提验证。

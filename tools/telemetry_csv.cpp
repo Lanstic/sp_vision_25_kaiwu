@@ -19,8 +19,12 @@ constexpr std::uint64_t FLUSH_ROWS = 256;
 }  // namespace
 
 TelemetryCsv::TelemetryCsv(
-  std::string path, std::vector<std::string> columns, std::size_t max_rows)
-: path_(std::move(path)), columns_(std::move(columns)), max_rows_(max_rows)
+  std::string path, std::vector<std::string> columns, std::size_t max_rows,
+  const TelemetryCsvTestHooks * test_hooks)
+: path_(std::move(path)),
+  columns_(std::move(columns)),
+  max_rows_(max_rows),
+  test_hooks_(test_hooks)
 {
   if (path_.empty() || columns_.empty() || max_rows_ == 0) {
     write_failed_.store(true, std::memory_order_relaxed);
@@ -56,9 +60,7 @@ TelemetryCsv::TelemetryCsv(
       try {
         write_loop();
       } catch (...) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        accepting_ = false;
-        write_failed_.store(true, std::memory_order_relaxed);
+        abandon_and_fail(0);
       }
     });
   } catch (...) {
@@ -69,6 +71,38 @@ TelemetryCsv::TelemetryCsv(
 }
 
 TelemetryCsv::~TelemetryCsv() { finish(); }
+
+void TelemetryCsv::notify_test_hook(const char * event)
+{
+#ifdef TELEMETRY_CSV_TEST_HOOKS
+  if (test_hooks_ && test_hooks_->on_event)
+    test_hooks_->on_event(event, file_, pending_flush_);
+#else
+  (void)event;
+#endif
+}
+
+void TelemetryCsv::record(const double * values, std::size_t count) noexcept
+{
+  if (!opened_) return;
+  if (values == nullptr || count != columns_.size()) {
+    rows_dropped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!accepting_ || queue_.size() >= max_rows_) {
+      rows_dropped_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    // vector的分配/复制可能失败，整个入队动作都在实时线程的noexcept边界内捕获。
+    queue_.emplace_back(values, values + count);
+  } catch (...) {
+    rows_dropped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  not_empty_.notify_one();
+}
 
 void TelemetryCsv::record(std::vector<double> row) noexcept
 {
@@ -85,6 +119,19 @@ void TelemetryCsv::record(std::vector<double> row) noexcept
     return;
   }
   not_empty_.notify_one();
+}
+
+void TelemetryCsv::disable() noexcept
+{
+  if (!opened_) return;
+  try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_) return;
+    accepting_ = false;
+    write_failed_.store(true, std::memory_order_relaxed);
+  } catch (...) {
+    write_failed_.store(true, std::memory_order_relaxed);
+  }
 }
 
 void TelemetryCsv::finish() noexcept
@@ -121,12 +168,40 @@ bool TelemetryCsv::write_row(const std::vector<double> & row)
   return static_cast<bool>(file_);
 }
 
+bool TelemetryCsv::flush_and_commit()
+{
+  notify_test_hook("before_flush");
+  file_.flush();
+  if (!file_) return false;
+  rows_written_.fetch_add(pending_flush_, std::memory_order_relaxed);
+  pending_flush_ = 0;
+  return true;
+}
+
+// 失败或异常时把尚未提交的缓冲/批/队列全部归入dropped。
+void TelemetryCsv::abandon_and_fail(std::uint64_t extra_dropped)
+{
+  std::uint64_t abandoned = pending_flush_ + extra_dropped;
+  pending_flush_ = 0;
+  try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    abandoned += queue_.size();
+    queue_.clear();
+    accepting_ = false;
+  } catch (...) {
+    // 锁失败极不可能；仍标记失败，不能把未知状态声称为保存成功。
+  }
+  rows_dropped_.fetch_add(abandoned, std::memory_order_relaxed);
+  write_failed_.store(true, std::memory_order_relaxed);
+  file_.close();
+}
+
 void TelemetryCsv::write_loop()
 {
   auto last_flush = std::chrono::steady_clock::now();
-  std::uint64_t since_flush = 0;
 
   while (true) {
+    notify_test_hook("before_poll");
     std::deque<std::vector<double>> batch;
     {
       std::unique_lock<std::mutex> lock(mutex_);
@@ -135,67 +210,60 @@ void TelemetryCsv::write_loop()
         if (stopping_) break;
         lock.unlock();
         const auto now = std::chrono::steady_clock::now();
-        if (since_flush > 0 && now - last_flush >= FLUSH_INTERVAL) {
-          file_.flush();
-          since_flush = 0;
-          last_flush = now;
-          if (!file_) {
-            {
-              std::lock_guard<std::mutex> guard(mutex_);
-              accepting_ = false;
-            }
-            write_failed_.store(true, std::memory_order_relaxed);
-            file_.close();
+        if (pending_flush_ > 0 && now - last_flush >= FLUSH_INTERVAL) {
+          if (!flush_and_commit()) {
+            abandon_and_fail(0);
             return;
           }
+          last_flush = now;
         }
         continue;
       }
       batch.swap(queue_);
     }
 
-    for (std::size_t i = 0; i < batch.size(); ++i) {
-      if (!write_row(batch[i])) {
-        std::size_t abandoned = batch.size() - i;
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          abandoned += queue_.size();
-          queue_.clear();
-          accepting_ = false;
+    for (std::size_t i = 0; i < batch.size();) {
+      try {
+        notify_test_hook("before_write");
+        if (!write_row(batch[i])) {
+          // pending_flush_含此前已进缓冲的批内行；当前失败行及之后的行尚未提交。
+          abandon_and_fail(batch.size() - i);
+          return;
         }
-        rows_dropped_.fetch_add(abandoned, std::memory_order_relaxed);
-        write_failed_.store(true, std::memory_order_relaxed);
-        file_.close();
+        ++pending_flush_;
+        ++i;
+      } catch (...) {
+        // batch在该作用域外已无法访问；异常时必须把当前及剩余行一并计入dropped。
+        abandon_and_fail(batch.size() - i);
         return;
       }
-      rows_written_.fetch_add(1, std::memory_order_relaxed);
-      ++since_flush;
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (since_flush >= FLUSH_ROWS || now - last_flush >= FLUSH_INTERVAL) {
-      file_.flush();
-      since_flush = 0;
-      last_flush = now;
-      if (!file_) {
-        std::size_t abandoned = 0;
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          abandoned = queue_.size();
-          queue_.clear();
-          accepting_ = false;
-        }
-        rows_dropped_.fetch_add(abandoned, std::memory_order_relaxed);
-        write_failed_.store(true, std::memory_order_relaxed);
-        file_.close();
+    if (pending_flush_ >= FLUSH_ROWS || now - last_flush >= FLUSH_INTERVAL) {
+      if (!flush_and_commit()) {
+        abandon_and_fail(0);
         return;
       }
+      last_flush = now;
     }
   }
 
+  // 尾批必须等flush和close都成功后才提交；close失败时不能对外声称已保存。
+  notify_test_hook("before_flush");
   file_.flush();
-  if (!file_) write_failed_.store(true, std::memory_order_relaxed);
+  if (!file_) {
+    abandon_and_fail(0);
+    return;
+  }
+  notify_test_hook("before_close");
   file_.close();
+  if (file_.fail()) {
+    abandon_and_fail(0);
+    return;
+  }
+  rows_written_.fetch_add(pending_flush_, std::memory_order_relaxed);
+  pending_flush_ = 0;
 }
 
 std::string TelemetryCsv::make_run_directory(const std::string & base_dir)

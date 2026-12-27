@@ -1,12 +1,17 @@
 // 纯标准库测试：异步CSV记录器的格式、排空、丢弃统计与失败隔离，不访问任何硬件。
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -33,6 +38,40 @@ std::vector<std::string> read_lines(const std::filesystem::path & path)
   }
   return lines;
 }
+
+// 第一次before_poll把写线程停在取队列之前，保证生产者能确定性地填满/排队。
+struct PollGate
+{
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool entered = false;
+  bool released = false;
+
+  bool block_if_first_poll(const char * event)
+  {
+    if (std::strcmp(event, "before_poll") != 0) return false;
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!entered) {
+      entered = true;
+      cv.notify_all();
+      cv.wait(lock, [this] { return released; });
+    }
+    return true;
+  }
+  bool wait_entered()
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, std::chrono::seconds(5), [this] { return entered; });
+  }
+  void release()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      released = true;
+    }
+    cv.notify_all();
+  }
+};
 
 struct TempDir
 {
@@ -116,6 +155,25 @@ bool test_rejected_rows_and_disabled(const std::filesystem::path & tmp)
     CHECK(read_lines(tmp / "reject.csv").size() == 2);
   }
   {
+    tools::TelemetryCsv zero_capacity((tmp / "zero_capacity.csv").string(), {"a"}, 0);
+    CHECK(!zero_capacity.opened());
+    CHECK(zero_capacity.write_failed());
+    zero_capacity.finish();
+    CHECK(zero_capacity.rows_written() == 0);
+  }
+  {
+    tools::TelemetryCsv disabled((tmp / "disabled.csv").string(), {"a"}, 4);
+    CHECK(disabled.opened());
+    disabled.disable();
+    const double value = 9.0;
+    disabled.record(&value, 1);
+    disabled.record({1.0});
+    disabled.finish();
+    CHECK(disabled.write_failed());
+    CHECK(disabled.rows_written() == 0);
+    CHECK(disabled.rows_dropped() == 2);
+  }
+  {
     tools::TelemetryCsv empty_columns((tmp / "empty.csv").string(), {}, 8);
     CHECK(!empty_columns.opened());
     CHECK(empty_columns.write_failed());
@@ -139,32 +197,182 @@ bool test_rejected_rows_and_disabled(const std::filesystem::path & tmp)
   return true;
 }
 
+bool test_stack_array_api(const std::filesystem::path & tmp)
+{
+  const auto path = tmp / "stack_array.csv";
+  const std::array<double, 3> row{0.5, std::nan(""), std::numeric_limits<double>::infinity()};
+  tools::TelemetryCsv csv(path.string(), {"a", "b", "c"}, 8);
+  CHECK(csv.opened());
+  csv.record(row.data(), row.size());
+  csv.record(nullptr, 3);
+  csv.record(row.data(), 2);
+  csv.finish();
+  CHECK(!csv.write_failed());
+  CHECK(csv.rows_written() == 1);
+  CHECK(csv.rows_dropped() == 2);
+  const auto lines = read_lines(path);
+  CHECK(lines.size() == 2);
+  CHECK(lines[1] == "0.5,nan,inf");
+  return true;
+}
+
 bool test_bounded_queue_accounting(const std::filesystem::path & tmp)
 {
   const auto path = tmp / "overflow.csv";
-  constexpr std::uint64_t total = 20000;
-  tools::TelemetryCsv csv(path.string(), {"index", "value"}, 1);
+  constexpr std::uint64_t total = 5;
+  PollGate gate;
+  tools::TelemetryCsvTestHooks hooks;
+  hooks.on_event = [&gate](const char * event, std::ostream &, std::uint64_t) {
+    (void)gate.block_if_first_poll(event);
+  };
+  tools::TelemetryCsv csv(path.string(), {"index", "value"}, 1, &hooks);
   CHECK(csv.opened());
+  CHECK(gate.wait_entered());
   for (std::uint64_t i = 0; i < total; ++i) {
     csv.record({static_cast<double>(i), static_cast<double>(i) * 0.5});
   }
+  gate.release();
   csv.finish();
   CHECK(!csv.write_failed());
-  std::printf("overflow burst: written=%llu dropped=%llu\n",
-    static_cast<unsigned long long>(csv.rows_written()),
-    static_cast<unsigned long long>(csv.rows_dropped()));
-  CHECK(csv.rows_written() > 0);
-  CHECK(csv.rows_dropped() > 0);  // 容量1且持续高速写入，写线程不可能从不落后
+  CHECK(csv.rows_written() == 1);
+  CHECK(csv.rows_dropped() == total - 1);
   CHECK(csv.rows_written() + csv.rows_dropped() == total);
-
   const auto lines = read_lines(path);
-  CHECK(lines.size() == static_cast<std::size_t>(csv.rows_written()) + 1);
+  CHECK(lines.size() == 2);
   CHECK(lines[0] == "index,value");
-  double previous = -1.0;
-  for (std::size_t i = 1; i < lines.size(); ++i) {
-    const double value = std::strtod(lines[i].c_str(), nullptr);
-    CHECK(value > previous);
-    previous = value;
+  CHECK(lines[1] == "0,0");
+  return true;
+}
+
+bool test_write_failure_accounting(const std::filesystem::path & tmp)
+{
+  const auto path = tmp / "write_failure.csv";
+  PollGate gate;
+  tools::TelemetryCsvTestHooks hooks;
+  std::uint64_t write_calls = 0;
+  hooks.on_event = [&](const char * event, std::ostream & stream, std::uint64_t) {
+    if (gate.block_if_first_poll(event)) return;
+    if (std::strcmp(event, "before_write") == 0) {
+      ++write_calls;
+      if (write_calls == 2) stream.setstate(std::ios::badbit);
+    }
+  };
+  {
+    tools::TelemetryCsv csv(path.string(), {"a", "b"}, 8, &hooks);
+    CHECK(csv.opened());
+    CHECK(gate.wait_entered());
+    csv.record({0.0, 0.5});
+    csv.record({1.0, 1.5});
+    csv.record({2.0, 2.5});
+    gate.release();
+    csv.finish();
+    std::printf("write failure: written=%llu dropped=%llu calls=%llu\n",
+      static_cast<unsigned long long>(csv.rows_written()),
+      static_cast<unsigned long long>(csv.rows_dropped()),
+      static_cast<unsigned long long>(write_calls));
+    CHECK(csv.write_failed());
+    CHECK(write_calls == 2);
+    CHECK(csv.rows_written() == 0);  // 第1行还在流缓冲，未flush不能算保存成功
+    CHECK(csv.rows_dropped() == 3);   // pending 1 + 失败行1 + 批内剩余1
+  }
+  return true;
+}
+
+bool test_flush_failure_accounting(const std::filesystem::path & tmp)
+{
+  const auto path = tmp / "flush_failure.csv";
+  PollGate gate;
+  tools::TelemetryCsvTestHooks hooks;
+  bool injected = false;
+  hooks.on_event = [&](const char * event, std::ostream & stream, std::uint64_t) {
+    if (gate.block_if_first_poll(event)) return;
+    if (std::strcmp(event, "before_flush") == 0 && !injected) {
+      injected = true;
+      stream.setstate(std::ios::badbit);
+    }
+  };
+  {
+    tools::TelemetryCsv csv(path.string(), {"a", "b"}, 8, &hooks);
+    CHECK(csv.opened());
+    CHECK(gate.wait_entered());
+    for (int i = 0; i < 4; ++i) csv.record({static_cast<double>(i), 0.25});
+    gate.release();
+    csv.finish();
+    std::printf("flush failure: written=%llu dropped=%llu\n",
+      static_cast<unsigned long long>(csv.rows_written()),
+      static_cast<unsigned long long>(csv.rows_dropped()));
+    CHECK(injected);
+    CHECK(csv.write_failed());
+    CHECK(csv.rows_written() == 0);  // 首次flush失败，之前的4行从未提交
+    CHECK(csv.rows_dropped() == 4);
+  }
+  return true;
+}
+
+bool test_close_failure_accounting(const std::filesystem::path & tmp)
+{
+  const auto path = tmp / "close_failure.csv";
+  constexpr std::uint64_t total = 4;
+  PollGate gate;
+  tools::TelemetryCsvTestHooks hooks;
+  std::uint64_t close_calls = 0;
+  hooks.on_event = [&](const char * event, std::ostream & stream, std::uint64_t) {
+    if (gate.block_if_first_poll(event)) return;
+    if (std::strcmp(event, "before_close") == 0) {
+      ++close_calls;
+      stream.setstate(std::ios::badbit);
+    }
+  };
+  {
+    tools::TelemetryCsv csv(path.string(), {"a", "b"}, 8, &hooks);
+    CHECK(csv.opened());
+    CHECK(gate.wait_entered());
+    for (std::uint64_t i = 0; i < total; ++i) {
+      csv.record({static_cast<double>(i), 0.125});
+    }
+    gate.release();
+    csv.finish();
+    std::printf("close failure: written=%llu dropped=%llu calls=%llu\n",
+      static_cast<unsigned long long>(csv.rows_written()),
+      static_cast<unsigned long long>(csv.rows_dropped()),
+      static_cast<unsigned long long>(close_calls));
+    CHECK(close_calls >= 1);
+    CHECK(csv.write_failed());
+    // 若此前周期flush已提交，written=4；若仍为尾批，close失败使written=0、dropped=4。
+    CHECK(csv.rows_written() + csv.rows_dropped() == total);
+    CHECK(csv.rows_written() == 0 || csv.rows_written() == total);
+  }
+  return true;
+}
+
+bool test_writer_exception_accounting(const std::filesystem::path & tmp)
+{
+  const auto path = tmp / "writer_exception.csv";
+  PollGate gate;
+  tools::TelemetryCsvTestHooks hooks;
+  std::uint64_t write_calls = 0;
+  hooks.on_event = [&](const char * event, std::ostream &, std::uint64_t) {
+    if (gate.block_if_first_poll(event)) return;
+    if (std::strcmp(event, "before_write") == 0) {
+      ++write_calls;
+      if (write_calls == 2) throw std::runtime_error("injected writer exception");
+    }
+  };
+  {
+    tools::TelemetryCsv csv(path.string(), {"a"}, 8, &hooks);
+    CHECK(csv.opened());
+    CHECK(gate.wait_entered());
+    for (int i = 0; i < 4; ++i) csv.record({static_cast<double>(i)});
+    gate.release();
+    csv.finish();
+    std::printf("writer exception: written=%llu dropped=%llu calls=%llu\n",
+      static_cast<unsigned long long>(csv.rows_written()),
+      static_cast<unsigned long long>(csv.rows_dropped()),
+      static_cast<unsigned long long>(write_calls));
+    CHECK(csv.write_failed());
+    CHECK(csv.rows_written() == 0);
+    CHECK(csv.rows_dropped() == 4);
+    CHECK(csv.rows_written() + csv.rows_dropped() == 4);
   }
   return true;
 }
@@ -191,7 +399,12 @@ int main()
   if (!test_header_rows_and_finish(tmp.path)) return 1;
   if (!test_precision_roundtrip(tmp.path)) return 1;
   if (!test_rejected_rows_and_disabled(tmp.path)) return 1;
+  if (!test_stack_array_api(tmp.path)) return 1;
   if (!test_bounded_queue_accounting(tmp.path)) return 1;
+  if (!test_write_failure_accounting(tmp.path)) return 1;
+  if (!test_flush_failure_accounting(tmp.path)) return 1;
+  if (!test_close_failure_accounting(tmp.path)) return 1;
+  if (!test_writer_exception_accounting(tmp.path)) return 1;
   if (!test_run_directory_uniqueness(tmp.path)) return 1;
   std::puts("telemetry_csv_test passed");
   return 0;

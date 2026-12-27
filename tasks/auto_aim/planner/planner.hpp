@@ -18,6 +18,13 @@ constexpr int HORIZON = HALF_HORIZON * 2;
 
 using Trajectory = Eigen::Matrix<double, 4, HORIZON>;  // yaw, yaw_vel, pitch, pitch_vel
 
+// Planner对遥测弹速的唯一规范化规则：范围外改为22m/s，NaN不满足比较条件而保持原样。
+// 调试遥测也调用本函数，确保日志记录的是实际传入Planner的有效弹速而不是原始遥测值。
+inline double normalize_bullet_speed(double bullet_speed)
+{
+  return (bullet_speed < 10 || bullet_speed > 25) ? 22.0 : bullet_speed;
+}
+
 struct Plan
 {
   // false表示释放云台；true表示本帧允许上位机接管云台
