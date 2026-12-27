@@ -258,6 +258,22 @@ MPC不应对单次现象直接大幅改Q/R。先确认检测、EKF `w`、端到�
 - **环境优先级**：原真机的 `/etc/profile`、`~/.profile`、`~/.bashrc` 还导出了 `MVCAM_SDK_PATH=/opt/MVS`、`MVCAM_COMMON_RUNENV=/opt/MVS/lib`、`MVCAM_GENICAM_CLPROTOCOL=/opt/MVS/lib/CLProtocol`、`ALLUSERSPROFILE=/opt/MVS/MVFG` 和 `LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:$LD_LIBRARY_PATH`。这些变量会令系统库优先；修复验收在非登录SSH环境中不依赖这些导出或手动 `LD_LIBRARY_PATH`，直接使用提交自带的新版运行库。诊断时用 `readelf -d <可执行文件> | grep RUNPATH` 和 `ldd <可执行文件> | grep MvCameraControl` 核实实际加载路径。
 - **验证边界**：真实相机烟测只启动 `camera_test -c=configs/mvs.yaml`，不打开云台串口、不使能摩擦轮、不发送开火；它验证枚举、取流转换和析构，不替代带检测/规划负载的整机门禁。
 
+### 4.9 PlotJuggler 离线 CSV 日志（`auto_aim_debug_mpc`）
+
+- **开关与位置**：配置 `telemetry_log`（缺省 `true`）开启/关闭，`telemetry_log_dir`（缺省 `logs/telemetry`）指定相对运行目录的根目录。每次运行新建 `<telemetry_log_dir>/<YYYY-MM-DD_HH-MM-SS>/`，同秒重名自动追加 `-2` 等后缀，写 `camera.csv` 与 `control.csv`。启动日志打印两个文件的绝对/运行相对路径，正常退出日志打印 `saved: path=... written=... dropped=...`。目录不会自动清理，长时间运行要自行归档/删除旧批次。
+- **格式与对齐**：标准逗号分隔文本，首行ASCII表头，classic locale、完整double往返精度、LF换行；所有数据列为数值，布尔为0/1，缺失目标EKF值为`nan`，缺失年龄为`-1`。两文件共用以记录器创建时刻为起点的`steady_clock`，`t_s`/`frame_t_s`单位为秒，其余耗时列后缀`_ms`为毫秒；导入PlotJuggler后把`t_s`设成共同X轴即可对齐同一时刻的采集、规划和云台数据。实时UDP `Plotter`仍照旧工作，不写文件。
+- **`camera.csv`（每处理一帧一行，17列）**：`t_s, frame_t_s, age_ms, camera_read_ms, gimbal_q_ms, detect_ms, track_ms, draw_ms, display_ms, ui_ms, loop_ms, raw_detections, kept_detections, target_count, target_last_id, tracker_state, displayed`。
+  - `frame_t_s`为相机交还时间戳相对共同起点；`age_ms`为该时间到跟踪完成；`camera_read_ms`=camera.read，`gimbal_q_ms`=gimbal.q插值，`detect_ms`=YOLO，`track_ms`=tracker.track，`draw_ms`=调试绘制，`display_ms`=resize/imshow/waitKey，`ui_ms`=draw开始到显示完成，`loop_ms`=整帧处理。非显示帧`displayed=0`且`display_ms=ui_ms=0`；即使关闭显示，检测、跟踪、raw/kept仍照常记录。
+  - `raw_detections`是送入tracker前的框数，`kept_detections`是tracker处理后的列表数，`target_count`是本帧返回目标数；`target_last_id`无目标为-1。`tracker_state`：0=lost，1=detecting，2=tracking，3=temp_lost，4=switching。
+- **`control.csv`（规划线程每次迭代一行，含输入不新鲜的NO FRAME期间，47列）**：`t_s, frame_t_s, frame_age_ms, imu_age_ms, inputs_fresh, gimbal_valid, gimbal_yaw, gimbal_yaw_vel, gimbal_pitch, gimbal_pitch_vel, bullet_speed, state, plan_ms, loop_ms, planner_control, target_present, plan_yaw, plan_yaw_vel, plan_yaw_acc, plan_pitch, plan_pitch_vel, plan_pitch_acc, target_yaw, target_pitch, yaw_error, pitch_error, fire_candidate, physically_aligned, fire_wait_active, fire, fric_on, fired, target_name, target_type, target_last_id, target_jumped, target_x, target_vx, target_y, target_vy, target_z, target_vz, target_a, target_w, target_r, target_l, target_h`。
+  - `frame_age_ms`/`imu_age_ms`是该规划迭代采用输入时的年龄，缺失-1、时钟倒退可为负；`inputs_fresh=0`表示任一输入不新鲜。云台角/角速度单位rad、rad/s，`bullet_speed`为本次规划采用的m/s，`gimbal_valid`为遥测结构当前有效标志。
+  - `state`为最终控制阶段：0=NO FRAME，1=HOLD，2=SEARCH，3=TRACK。`plan_ms`只含有目标时`planner.plan(target)`调用，`loop_ms`为规划迭代到发送完成的耗时。`planner_control`是搜索接管前的规划器control；`plan_*`、`target_yaw/pitch`、最终`fire/fric_on`是实际下发/搜索生成的最终值；`fire_candidate/physically_aligned`是加云台误差和连续稳定门控前的候选/对准，`fire_wait_active`表示连续收敛计时中，`yaw_error/pitch_error`为绝对角误差rad。
+  - NO FRAME行：`inputs_fresh=0,state=0,target_present=0,plan_ms=0`，六轴云台实测字段保留当时遥测快照，`plan_*`/`target_yaw/pitch`/所有fire/fric字段记0，`yaw_error/pitch_error`和目标EKF列记`nan`，目标类别/ID记-1。这些零是安全门控值，不代表当时有有效目标。
+  - `target_name`沿用ArmorName枚举：0=one,1=two,2=three,3=four,4=five,5=sentry,6=outpost,7=base,8=not_armor；`target_type`：0=big,1=small；`target_last_id`无目标-1，`target_jumped`布尔。`target_present=1`时最后11列为`Target::ekf_x()`依次`[x,vx,y,vy,z,vz,a,w,r,l,h]`：位置m、速度m/s、转角a/角速度w为rad、rad/s、半径/长度差/高度差r,l,h为m；无目标时这11列为`nan`。
+  - `fired`沿用旧Plotter定义，只是遥测`bullet_count`比上轮增加；当前0x5A遥测该计数固定0，因此不能当真实发弹计数，也不能用`fire/fric_on`日志证明实车已经发弹。
+- **低开销与丢行**：每文件容量8192行的有界队列，生产者只做复制入队，独立写线程批量flush并约每100ms周期落盘。磁盘慢或卡住时队列满会丢弃**新**行并累计`dropped`，绝不阻塞相机/规划线程；写失败后置位并禁用该文件，最终日志会显示`write failed`和written/dropped。正常SIGINT退出会先排空已有行再关文件；突然断电/SIGKILL可能丢失尚未flush的缓冲尾部。日志创建/open失败只告警，不改变控制输出。
+- **验证边界与用途**：这组CSV用于离线复盘检测/跟踪耗时、帧龄、云台跟踪误差、MPC目标/输出、HOLD/SEARCH、开火门控和EKF状态；它不是新的安全认证或实时闭环，也不替代文本`stats`日志。新增记录器的标准库测试与实际验证边界见`docs/remaining_issues_verification.md`第7节。
+
 ## 5. 自主开火当前边界
 
 当前上位机已具备：

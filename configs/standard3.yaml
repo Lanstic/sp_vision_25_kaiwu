@@ -169,6 +169,12 @@ search_delay_s: 2.0
 frame_timeout_s: 0.30
 imu_timeout_s: 0.30
 
+#####-----PlotJuggler离线日志（auto_aim_debug_mpc）-----#####
+# true时每次运行在 telemetry_log_dir/<运行时间>/ 写 camera.csv、control.csv；仅旁路记录，不改变控制/开火逻辑。设为false关闭。
+telemetry_log: true
+# 相对运行工作目录；每批新建唯一时间戳子目录，不自动清理。两个CSV按t_s对齐，可一起拖入PlotJuggler。
+telemetry_log_dir: "logs/telemetry"
+
 #####-----能量机关参数（自瞄debug入口不使用）-----#####
 # 以下参数只被Buff_Detector/Aimer链路读取，不会影响auto_aim_debug_mpc。
 model: "assets/yolo11_buff_int8.xml" # 仅能量机关检测模型

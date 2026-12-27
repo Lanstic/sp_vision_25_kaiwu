@@ -72,6 +72,11 @@ search_delay_s: 2.0
 frame_timeout_s: 0.30
 imu_timeout_s: 0.30
 
+#####-----PlotJuggler离线日志（auto_aim_debug_mpc）-----#####
+# true时每次运行在 telemetry_log_dir/<运行时间>/ 写 camera.csv、control.csv；仅旁路记录，不改变控制/开火逻辑。设为false关闭。
+telemetry_log: true
+# 相对运行工作目录；每批新建唯一时间戳子目录，不自动清理。两个CSV按t_s对齐，可一起拖入PlotJuggler。
+telemetry_log_dir: "logs/telemetry"
 #####-----aimer参数-----#####
 yaw_offset: -0.8 # degree -2.5
 pitch_offset: -1  # degree 2

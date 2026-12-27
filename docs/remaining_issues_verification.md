@@ -79,3 +79,33 @@ ctest --test-dir build --output-on-failure -R 'tracker_test|searcher_test|target
 已修复：仓库ARM64自带运行库版本落后/配套库缺失导致默认加载时无法枚举真实相机；新提交在非登录、无手动库路径覆盖的环境中已用真实海康MV-CS004-10UC取流验证。这里只验证相机枚举、取流、像素转换、线程退出和析构。
 
 未验证/不应外推：带YOLO/跟踪/MPC负载的FPS与帧龄、UI叠加、真实断流重连与USB复位、IMU中断、云台闭环、下位机保持/制动、摩擦轮、自主开火或任何发射行为；全程没有打开云台串口或启动 `auto_aim_debug_mpc`/`autoaim_ros2_node`。
+
+## 7. PlotJuggler离线CSV日志（2026-12-27）
+
+### 7.1 实现范围
+
+- 新增纯标准库 `tools::TelemetryCsv`（`tools/telemetry_csv.hpp/.cpp`）：每实例容量8192行、单写线程、队列满丢弃新行并计数、约每100ms/256行flush、正常退出排空、写失败隔离，固定表头/classic locale/LF/完整double精度。
+- `src/auto_aim_debug_mpc.cpp` 在配置读取后创建 `camera.csv`（17列）和`control.csv`（47列），共用`steady_clock`起点`t_s`。相机线程记录耗时、raw/kept、目标ID、tracker状态/显示标志；规划线程正常路径记录年龄、云台/规划/门控/EKF全部字段，NO FRAME提前退出路径也记录。只在记录器开启且尚未写失败时构造行；控制算法、队列和发送调用顺序未改。
+- `configs/sentry.yaml`、`configs/standard3.yaml` 新增 `telemetry_log: true` 与 `telemetry_log_dir: "logs/telemetry"`；列、单位、枚举和限制见 `docs/sentry_autoaim_modules_and_parameters.md` 4.9。
+
+### 7.2 本机实际验证（Windows，MSYS2 g++ 15.2.0）
+
+```text
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -g -pthread -I. tests/telemetry_csv_test.cpp tools/telemetry_csv.cpp -o /tmp/telemetry_csv_test && /tmp/telemetry_csv_test
+overflow burst: written=579 dropped=19421
+telemetry_csv_test passed
+
+g++ -std=c++17 -Wall -Wextra -Werror -O1 -g -D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS -pthread -I. tests/telemetry_csv_test.cpp tools/telemetry_csv.cpp -o /tmp/telemetry_csv_test_dbg && /tmp/telemetry_csv_test_dbg
+overflow burst: written=729 dropped=19271
+telemetry_csv_test passed
+```
+
+两次退出码均为0。测试实际校验：精确表头与数值行顺序（含`nan`/`inf`）、double往返精度、析构/显式`finish`排空且重复调用安全、错误列数和`finish`后写入计入dropped、非法路径/空列名不崩溃并标记失败、容量1下20000行突发写入`written+dropped==20000`且文件行数=`written+1`、写入索引严格递增、同一秒连续创建运行目录返回不同路径。突发丢弃数随线程调度变化，因此没有把某个具体written/dropped值写死为断言；耗时和稳定性不代表Jetson上的实测开销。
+
+PyYAML解析两份配置成功：`telemetry_log=True`、`telemetry_log_dir='logs/telemetry'`、`search_delay_s=2.0`、`frame_timeout_s=0.3`。
+
+### 7.3 未验证项
+
+- 编写并验证时Jetson `192.168.123.50` SSH连接超时，未能在目标机重新编译或运行CTest；`auto_aim_debug_mpc` 的整机编译/链接、两个CSV的真实每帧/规划行数、异步写入开销和PlotJuggler软件实际导入显示均未实测。不能把纯记录器测试通过写成整机日志功能已在真机生效。
+- 按“不发射/不接管实车”的约束没有运行 `auto_aim_debug_mpc`：启动它会打开云台串口并可能使能摩擦轮/开火。因此本记录不包含真实运行产生的CSV样本、带负载帧率/帧龄、断流、IMU中断、下位机保持/制动或发射验证。
+- 日志字段来源和单位来自源码审查及单元测试的表头/格式化；正式分析前仍需目标机重新编译并跑一次架空、清膛、确认不会发射的短时调试运行，检查启动路径、行数、`written/dropped`、两文件`t_s`对齐和数值单位。

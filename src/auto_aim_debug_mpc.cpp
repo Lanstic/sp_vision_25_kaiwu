@@ -3,11 +3,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "io/camera.hpp"
 #include "io/gimbal/gimbal.hpp"
@@ -22,6 +26,7 @@
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
+#include "tools/telemetry_csv.hpp"
 #include "tools/thread_safe_queue.hpp"
 #include "tools/yaml.hpp"
 
@@ -91,6 +96,61 @@ double elapsed_ms(
 {
   return std::chrono::duration<double, std::milli>(to - from).count();
 }
+
+double elapsed_s(
+  std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to)
+{
+  return std::chrono::duration<double>(to - from).count();
+}
+
+// PlotJuggler离线CSV表头；列顺序必须与各线程填写的行严格一致，单位见文档。
+const std::vector<std::string> camera_telemetry_columns()
+{
+  return {
+    "t_s",         "frame_t_s",        "age_ms",          "camera_read_ms",
+    "gimbal_q_ms", "detect_ms",        "track_ms",        "draw_ms",
+    "display_ms",  "ui_ms",            "loop_ms",         "raw_detections",
+    "kept_detections", "target_count", "target_last_id",   "tracker_state",
+    "displayed"};
+}
+
+const std::vector<std::string> control_telemetry_columns()
+{
+  return {
+    "t_s",             "frame_t_s",      "frame_age_ms",    "imu_age_ms",
+    "inputs_fresh",    "gimbal_valid",   "gimbal_yaw",      "gimbal_yaw_vel",
+    "gimbal_pitch",    "gimbal_pitch_vel", "bullet_speed",  "state",
+    "plan_ms",         "loop_ms",        "planner_control", "target_present",
+    "plan_yaw",        "plan_yaw_vel",   "plan_yaw_acc",    "plan_pitch",
+    "plan_pitch_vel",  "plan_pitch_acc", "target_yaw",      "target_pitch",
+    "yaw_error",       "pitch_error",    "fire_candidate",  "physically_aligned",
+    "fire_wait_active", "fire",          "fric_on",         "fired",
+    "target_name",     "target_type",    "target_last_id",  "target_jumped",
+    "target_x",        "target_vx",      "target_y",        "target_vy",
+    "target_z",        "target_vz",      "target_a",        "target_w",
+    "target_r",        "target_l",       "target_h"};
+}
+
+// CSV用稳定数值码，避免中文字符串或状态拼写变化影响PlotJuggler解析。
+int tracker_state_code(const std::string & state)
+{
+  if (state == "detecting") return 1;
+  if (state == "tracking") return 2;
+  if (state == "temp_lost") return 3;
+  if (state == "switching") return 4;
+  return 0;  // lost
+}
+
+int display_state_code(DisplayState state)
+{
+  switch (state) {
+    case DisplayState::hold: return 1;
+    case DisplayState::search: return 2;
+    case DisplayState::track: return 3;
+    case DisplayState::no_frame:
+    default: return 0;
+  }
+}
 }  // namespace
 
 const std::string keys =
@@ -126,6 +186,42 @@ int main(int argc, char * argv[])
   const double frame_timeout_s = read_timeout("frame_timeout_s", DEFAULT_FRAME_TIMEOUT_S);
   const double imu_timeout_s = read_timeout("imu_timeout_s", DEFAULT_IMU_TIMEOUT_S);
 
+  // 离线分析日志默认开启；只旁路记录，不参与规划、云台发送或开火门控。
+  const bool telemetry_enabled =
+    config["telemetry_log"] ? config["telemetry_log"].as<bool>() : true;
+  const std::string telemetry_base_dir =
+    config["telemetry_log_dir"] ? config["telemetry_log_dir"].as<std::string>() :
+                                    std::string("logs/telemetry");
+  // 相机与规划线程共用的单调钟起点，两个CSV按t_s对齐；文件时间戳用于人为找运行批次。
+  const auto telemetry_epoch = std::chrono::steady_clock::now();
+  std::unique_ptr<tools::TelemetryCsv> camera_telemetry;
+  std::unique_ptr<tools::TelemetryCsv> control_telemetry;
+  if (telemetry_enabled) {
+    const auto run_dir = tools::TelemetryCsv::make_run_directory(telemetry_base_dir);
+    if (run_dir.empty()) {
+      tools::logger()->warn(
+        "telemetry log disabled: cannot create directory {}", telemetry_base_dir);
+    } else {
+      camera_telemetry = std::make_unique<tools::TelemetryCsv>(
+        run_dir + "/camera.csv", camera_telemetry_columns());
+      if (camera_telemetry->opened())
+        tools::logger()->info("telemetry camera log: {}", camera_telemetry->path());
+      else {
+        tools::logger()->warn("cannot open telemetry camera log in {}", run_dir);
+        camera_telemetry.reset();
+      }
+
+      control_telemetry = std::make_unique<tools::TelemetryCsv>(
+        run_dir + "/control.csv", control_telemetry_columns());
+      if (control_telemetry->opened())
+        tools::logger()->info("telemetry control log: {}", control_telemetry->path());
+      else {
+        tools::logger()->warn("cannot open telemetry control log in {}", run_dir);
+        control_telemetry.reset();
+      }
+    }
+  }
+
   auto_aim::YOLO yolo(config_path, debug_display);
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
@@ -146,7 +242,7 @@ int main(int argc, char * argv[])
 
   std::atomic<bool> quit = false;
   auto plan_thread = std::thread([&]() {
-    auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = telemetry_epoch;
     auto last_plan_stats = t0;
     StageStats plan_stats;
     uint16_t last_bullet_count = 0;
@@ -160,6 +256,7 @@ int main(int argc, char * argv[])
     std::chrono::steady_clock::time_point last_gate_log{};
 
     while (!quit) {
+      const auto plan_iteration_begin = std::chrono::steady_clock::now();
       // 读的是容量1的最新帧快照；没有新帧时采集时间不变，年龄会继续增长
       auto frame = target_queue.front();
       auto gs = gimbal.state();
@@ -183,6 +280,40 @@ int main(int argc, char * argv[])
           (void)planner.plan(std::optional<auto_aim::Target>{}, gs.bullet_speed);
         }
         gimbal.send(false, false, 0, 0, 0, 0, 0, 0, false);
+
+        if (control_telemetry && control_telemetry->opened() && !control_telemetry->write_failed()) {
+          const double nan = std::numeric_limits<double>::quiet_NaN();
+          const auto sample_time = std::chrono::steady_clock::now();
+          std::vector<double> row;
+          row.reserve(47);
+          // t_s, frame_t_s, frame_age_ms, imu_age_ms, inputs_fresh, gimbal_valid
+          row.insert(
+            row.end(),
+            {elapsed_s(telemetry_epoch, sample_time),
+             has_frame ? elapsed_s(telemetry_epoch, frame.capture_time) : nan,
+             frame_health.age_ms, imu_health.age_ms, 0.0, gs.valid ? 1.0 : 0.0});
+          // gimbal_yaw, gimbal_yaw_vel, gimbal_pitch, gimbal_pitch_vel, bullet_speed
+          row.insert(
+            row.end(),
+            {static_cast<double>(gs.yaw), static_cast<double>(gs.yaw_vel),
+             static_cast<double>(gs.pitch), static_cast<double>(gs.pitch_vel),
+             static_cast<double>(gs.bullet_speed)});
+          // state(NO FRAME), plan_ms, loop_ms, planner_control, target_present
+          row.insert(
+            row.end(),
+            {0.0, 0.0, elapsed_ms(plan_iteration_begin, sample_time), 0.0, 0.0});
+          // plan_yaw, plan_yaw_vel, plan_yaw_acc, plan_pitch, plan_pitch_vel, plan_pitch_acc
+          row.insert(row.end(), {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+          // target_yaw, target_pitch, yaw_error, pitch_error
+          row.insert(row.end(), {0.0, 0.0, nan, nan});
+          // fire_candidate, physically_aligned, fire_wait_active, fire, fric_on, fired
+          row.insert(row.end(), {0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+          // target_name, target_type, target_last_id, target_jumped
+          row.insert(row.end(), {-1.0, -1.0, -1.0, 0.0});
+          // target_x..target_h：门控关闭时没有可用于控制的当前目标快照
+          row.insert(row.end(), 11, nan);
+          control_telemetry->record(std::move(row));
+        }
 
         int reason_code = 0;
         const char * reason = "";
@@ -236,10 +367,12 @@ int main(int argc, char * argv[])
       }
 
       auto_aim::Plan plan{};
+      double plan_ms = 0.0;
       if (target.has_value()) {
         const auto plan_begin = std::chrono::steady_clock::now();
         plan = planner.plan(target, gs.bullet_speed);
-        plan_stats.add(elapsed_ms(plan_begin, std::chrono::steady_clock::now()));
+        plan_ms = elapsed_ms(plan_begin, std::chrono::steady_clock::now());
+        plan_stats.add(plan_ms);
       }
 
       const bool planner_control = plan.control;
@@ -282,6 +415,60 @@ int main(int argc, char * argv[])
 
       auto fired = gs.bullet_count > last_bullet_count;
       last_bullet_count = gs.bullet_count;
+
+      if (control_telemetry && control_telemetry->opened() && !control_telemetry->write_failed()) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const auto sample_time = std::chrono::steady_clock::now();
+        const Eigen::VectorXd ekf_x = target.has_value() ? target->ekf_x() : Eigen::VectorXd{};
+        std::vector<double> row;
+        row.reserve(47);
+        // t_s, frame_t_s, frame_age_ms, imu_age_ms, inputs_fresh, gimbal_valid
+        row.insert(
+          row.end(),
+          {elapsed_s(telemetry_epoch, sample_time), elapsed_s(telemetry_epoch, frame.capture_time),
+           frame_health.age_ms, imu_health.age_ms, 1.0, gs.valid ? 1.0 : 0.0});
+        // gimbal_yaw, gimbal_yaw_vel, gimbal_pitch, gimbal_pitch_vel, bullet_speed
+        row.insert(
+          row.end(),
+          {static_cast<double>(gs.yaw), static_cast<double>(gs.yaw_vel),
+           static_cast<double>(gs.pitch), static_cast<double>(gs.pitch_vel),
+           static_cast<double>(gs.bullet_speed)});
+        // state, plan_ms, loop_ms, planner_control, target_present
+        row.insert(
+          row.end(),
+          {static_cast<double>(display_state_code(overlay_state.load())), plan_ms,
+           elapsed_ms(plan_iteration_begin, sample_time), planner_control ? 1.0 : 0.0,
+           target.has_value() ? 1.0 : 0.0});
+        // plan_yaw, plan_yaw_vel, plan_yaw_acc, plan_pitch, plan_pitch_vel, plan_pitch_acc
+        row.insert(
+          row.end(), {static_cast<double>(plan.yaw), static_cast<double>(plan.yaw_vel),
+                      static_cast<double>(plan.yaw_acc), static_cast<double>(plan.pitch),
+                      static_cast<double>(plan.pitch_vel), static_cast<double>(plan.pitch_acc)});
+        // target_yaw, target_pitch, yaw_error, pitch_error
+        row.insert(
+          row.end(), {static_cast<double>(plan.target_yaw),
+                      static_cast<double>(plan.target_pitch), yaw_error, pitch_error});
+        // fire_candidate, physically_aligned, fire_wait_active, fire, fric_on, fired
+        row.insert(
+          row.end(), {fire_candidate ? 1.0 : 0.0, physically_aligned ? 1.0 : 0.0,
+                      fire_wait_active ? 1.0 : 0.0, plan.fire ? 1.0 : 0.0,
+                      plan.fric_on ? 1.0 : 0.0, fired ? 1.0 : 0.0});
+        // target_name, target_type, target_last_id, target_jumped
+        if (target.has_value()) {
+          row.insert(
+            row.end(),
+            {static_cast<double>(static_cast<int>(target->name)),
+             static_cast<double>(static_cast<int>(target->armor_type)),
+             static_cast<double>(target->last_id), target->jumped ? 1.0 : 0.0});
+        } else {
+          row.insert(row.end(), {-1.0, -1.0, -1.0, 0.0});
+        }
+        // x, vx, y, vy, z, vz, a, w, r, l, h；无目标时缺失值写nan
+        for (int i = 0; i < 11; ++i) {
+          row.push_back(target.has_value() ? ekf_x[i] : nan);
+        }
+        control_telemetry->record(std::move(row));
+      }
 
       nlohmann::json data;
       data["t"] = tools::delta_time(std::chrono::steady_clock::now(), t0);
@@ -352,21 +539,26 @@ int main(int argc, char * argv[])
     const auto stage_begin = std::chrono::steady_clock::now();
     camera.read(img, t);
     const auto after_read = std::chrono::steady_clock::now();
-    camera_read_stats.add(elapsed_ms(stage_begin, after_read));
+    const double camera_read_ms = elapsed_ms(stage_begin, after_read);
+    camera_read_stats.add(camera_read_ms);
     auto q = gimbal.q(t);
-    gimbal_q_stats.add(elapsed_ms(after_read, std::chrono::steady_clock::now()));
+    const double gimbal_q_ms = elapsed_ms(after_read, std::chrono::steady_clock::now());
+    gimbal_q_stats.add(gimbal_q_ms);
 
     solver.set_R_gimbal2world(q);
     const auto before_detect = std::chrono::steady_clock::now();
     auto armors = yolo.detect(img);
     const auto after_detect = std::chrono::steady_clock::now();
-    detect_stats.add(elapsed_ms(before_detect, after_detect));
+    const double detect_ms = elapsed_ms(before_detect, after_detect);
+    detect_stats.add(detect_ms);
     const int raw_count = static_cast<int>(armors.size());
     auto targets = tracker.track(armors, t);
     const auto after_track = std::chrono::steady_clock::now();
-    track_stats.add(elapsed_ms(after_detect, after_track));
+    const double track_ms = elapsed_ms(after_detect, after_track);
+    track_stats.add(track_ms);
     // age从SDK交还图像的相机采集时间算起，包含排队、检测与跟踪处理
-    age_stats.add(elapsed_ms(t, after_track));
+    const double age_ms = elapsed_ms(t, after_track);
+    age_stats.add(age_ms);
     overlay_raw.store(raw_count);
     overlay_kept.store(static_cast<int>(armors.size()));
     if (targets.empty()) {
@@ -409,7 +601,10 @@ int main(int argc, char * argv[])
         solver.reproject_armor(aim_xyza.head(3), aim_xyza[3], target.armor_type, target.name);
       tools::draw_points(img, image_points, {0, 0, 255});
     }
-    draw_stats.add(elapsed_ms(draw_begin, std::chrono::steady_clock::now()));
+    const double draw_ms = elapsed_ms(draw_begin, std::chrono::steady_clock::now());
+    draw_stats.add(draw_ms);
+    double display_ms = 0.0;
+    double ui_ms = 0.0;
 
     if (display_due) {
       if (targets.empty()) {
@@ -437,13 +632,34 @@ int main(int argc, char * argv[])
       cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸，窗口可再缩放
       cv::imshow("reprojection", img);
       auto key = cv::waitKey(1);
-      display_stats.add(elapsed_ms(display_begin, std::chrono::steady_clock::now()));
-      ui_stats.add(elapsed_ms(draw_begin, std::chrono::steady_clock::now()));
+      display_ms = elapsed_ms(display_begin, std::chrono::steady_clock::now());
+      ui_ms = elapsed_ms(draw_begin, std::chrono::steady_clock::now());
+      display_stats.add(display_ms);
+      ui_stats.add(ui_ms);
       last_display = std::chrono::steady_clock::now();
       if (key == 'q') break;
     }
 
     const auto loop_end = std::chrono::steady_clock::now();
+    if (camera_telemetry && camera_telemetry->opened() && !camera_telemetry->write_failed()) {
+      std::vector<double> row;
+      row.reserve(17);
+      // t_s, frame_t_s, age_ms, camera_read_ms, gimbal_q_ms, detect_ms, track_ms, draw_ms
+      row.insert(
+        row.end(),
+        {elapsed_s(telemetry_epoch, loop_end), elapsed_s(telemetry_epoch, t), age_ms,
+         camera_read_ms, gimbal_q_ms, detect_ms, track_ms, draw_ms});
+      // display_ms, ui_ms, loop_ms, raw_detections, kept_detections, target_count,
+      // target_last_id, tracker_state, displayed
+      row.insert(
+        row.end(),
+        {display_ms, ui_ms, elapsed_ms(stage_begin, loop_end), static_cast<double>(raw_count),
+         static_cast<double>(armors.size()), static_cast<double>(targets.size()),
+         targets.empty() ? -1.0 : static_cast<double>(targets.front().last_id),
+         static_cast<double>(tracker_state_code(tracker.state())), display_due ? 1.0 : 0.0});
+      camera_telemetry->record(std::move(row));
+    }
+
     const double stats_elapsed_s =
       std::chrono::duration<double>(loop_end - last_camera_stats).count();
     if (stats_elapsed_s >= STATS_INTERVAL_S) {
@@ -481,6 +697,23 @@ int main(int argc, char * argv[])
   quit = true;
   if (plan_thread.joinable()) plan_thread.join();
   gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+
+  // 先等后台写线程排空并关闭，再把实际落盘/丢弃数量打印到普通文本日志；析构仍会兜底。
+  auto finish_telemetry = [](const char * name, std::unique_ptr<tools::TelemetryCsv> & recorder) {
+    if (!recorder) return;
+    recorder->finish();
+    if (recorder->write_failed()) {
+      tools::logger()->warn(
+        "{} telemetry write failed: path={} written={} dropped={}", name, recorder->path(),
+        recorder->rows_written(), recorder->rows_dropped());
+    } else {
+      tools::logger()->info(
+        "{} telemetry saved: path={} written={} dropped={}", name, recorder->path(),
+        recorder->rows_written(), recorder->rows_dropped());
+    }
+  };
+  finish_telemetry("camera", camera_telemetry);
+  finish_telemetry("control", control_telemetry);
 
   return 0;
 }

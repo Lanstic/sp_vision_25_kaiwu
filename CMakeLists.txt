@@ -98,6 +98,10 @@ add_test(NAME camera_queue_test COMMAND camera_queue_test)
 add_executable(freshness_test tests/freshness_test.cpp)
 add_test(NAME freshness_test COMMAND freshness_test)
 
+# PlotJuggler离线日志记录器：仅依赖标准库，验证异步写入/排空和丢弃统计
+add_executable(telemetry_csv_test tests/telemetry_csv_test.cpp tools/telemetry_csv.cpp)
+add_test(NAME telemetry_csv_test COMMAND telemetry_csv_test)
+
 # 海康取流恢复：Linux下用假的MVS SDK/libusb替代真实硬件库，驱动真实HikRobot实现
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(hikrobot_recovery_test tests/hikrobot_recovery_test.cpp io/hikrobot/hikrobot.cpp)
