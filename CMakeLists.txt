@@ -90,6 +90,11 @@ target_sources(searcher_test PRIVATE tasks/auto_aim/searcher.cpp)
 target_link_libraries(searcher_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
 add_test(NAME searcher_test COMMAND searcher_test)
 
+# 多目标缺失接管测试：仅依赖算法库与临时YAML，不依赖硬件
+add_executable(tracker_test tests/tracker_test.cpp)
+target_link_libraries(tracker_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+add_test(NAME tracker_test COMMAND tracker_test)
+
 target_link_libraries(auto_aim_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
 target_link_libraries(auto_buff_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)
 target_link_libraries(camera_detect_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools auto_aim io)

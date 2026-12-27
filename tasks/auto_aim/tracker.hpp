@@ -55,6 +55,8 @@ private:
 
   bool set_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t);
 
+  bool set_target(const Armor & armor, std::chrono::steady_clock::time_point t);
+
   bool update_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t);
 
   bool confirm_candidate(const Armor & armor, int required_count);

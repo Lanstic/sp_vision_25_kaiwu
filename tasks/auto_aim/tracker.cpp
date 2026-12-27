@@ -144,53 +144,56 @@ std::list<Target> Tracker::track(
     reset_pending_candidate();
   }
   else {
-    const auto * current_observation = closest_current_observation(armors, target_);
-    const bool current_near_edge = current_observation != nullptr && near_edge(*current_observation);
-    const Armor * switch_candidate = nullptr;
+    const Armor * current_observation = closest_current_observation(armors, target_);
 
-    // 当前目标进入边缘区时，优先确认画面中心区域的其他目标
-    if (current_near_edge) {
-      for (const auto & armor : armors) {
-        if (!same_target(armor, target_) && !near_edge(armor)) {
-          switch_candidate = &armor;
-          break;
-        }
-      }
-    }
+    if (current_observation != nullptr) {
+      // 当前目标仍在画面中：继续跟踪，仅允许高优先级或边缘预切换目标经2帧确认后接管
+      const bool current_near_edge = near_edge(*current_observation);
+      const Armor * switch_candidate = nullptr;
 
-    // 没有边缘预切换目标时，只允许画面中心区域的高优先级目标主动接管
-    if (switch_candidate == nullptr) {
-      for (const auto & armor : armors) {
-        if (same_target(armor, target_) || near_edge(armor)) continue;
-        if (armor.priority < target_.priority) {
-          switch_candidate = &armor;
-          break;
-        }
-      }
-    }
-
-    if (switch_candidate != nullptr && confirm_candidate(*switch_candidate, 2)) {
-      found = set_target(armors, t);
-      reset_pending_candidate();
+      // 当前目标进入边缘区时，优先确认画面中心区域的其他目标
       if (current_near_edge) {
-        tools::logger()->debug("auto_aim edge switch to {}", ARMOR_NAMES[switch_candidate->name]);
-      } else {
-        tools::logger()->debug("auto_aim switch target to {}", ARMOR_NAMES[switch_candidate->name]);
+        for (const auto & armor : armors) {
+          if (!same_target(armor, target_) && !near_edge(armor)) {
+            switch_candidate = &armor;
+            break;
+          }
+        }
       }
-    } else {
-      found = update_target(armors, t);
 
-      if (found && switch_candidate == nullptr) {
-        reset_pending_candidate();
-      } else if (switch_candidate == nullptr && !armors.empty() &&
-                 confirm_candidate(armors.front(), 6)) {
-        // 低优先级候选需连续确认六帧，避免高优先级目标短暂漏检时造成来回切换
-        found = set_target(armors, t);
-        reset_pending_candidate();
-        tools::logger()->debug("auto_aim relock target {}", ARMOR_NAMES[armors.front().name]);
-      } else if (armors.empty()) {
-        reset_pending_candidate();
+      // 没有边缘预切换目标时，只允许画面中心区域的高优先级目标主动接管
+      if (switch_candidate == nullptr) {
+        for (const auto & armor : armors) {
+          if (same_target(armor, target_) || near_edge(armor)) continue;
+          if (armor.priority < target_.priority) {
+            switch_candidate = &armor;
+            break;
+          }
+        }
       }
+
+      if (switch_candidate != nullptr && confirm_candidate(*switch_candidate, 2)) {
+        found = set_target(*switch_candidate, t);
+        reset_pending_candidate();
+        if (current_near_edge) {
+          tools::logger()->debug("auto_aim edge switch to {}", ARMOR_NAMES[switch_candidate->name]);
+        } else {
+          tools::logger()->debug("auto_aim switch target to {}", ARMOR_NAMES[switch_candidate->name]);
+        }
+      } else {
+        found = update_target(armors, t);
+        if (switch_candidate == nullptr) reset_pending_candidate();
+      }
+    } else if (!armors.empty()) {
+      // 原目标当帧未出现但画面仍有其他目标：立即接管排序最佳目标，不触发丢失保持/搜索
+      found = set_target(armors.front(), t);
+      reset_pending_candidate();
+      tools::logger()->debug("auto_aim switch target to {} (primary missing)", ARMOR_NAMES[target_.name]);
+    } else {
+      // 画面中没有任何可跟踪目标：保留temp_lost容错计数，但不向规划器输出旧预测
+      target_.predict(t);
+      found = false;
+      reset_pending_candidate();
     }
   }
 
@@ -371,34 +374,38 @@ void Tracker::state_machine(bool found)
 bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t)
 {
   if (armors.empty()) return false;
+  return set_target(armors.front(), t);
+}
 
-  auto & armor = armors.front();
-  solver_.solve(armor);
+bool Tracker::set_target(const Armor & armor, std::chrono::steady_clock::time_point t)
+{
+  Armor solved = armor;
+  solver_.solve(solved);
 
   // 根据兵种优化初始化参数
-  auto is_balance = (armor.type == ArmorType::big) &&
-                    (armor.name == ArmorName::three || armor.name == ArmorName::four ||
-                     armor.name == ArmorName::five);
+  auto is_balance = (solved.type == ArmorType::big) &&
+                    (solved.name == ArmorName::three || solved.name == ArmorName::four ||
+                     solved.name == ArmorName::five);
 
   if (is_balance) {
     Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
-    target_ = Target(armor, t, 0.2, 2, P0_dig);
+    target_ = Target(solved, t, 0.2, 2, P0_dig);
   }
 
-  else if (armor.name == ArmorName::outpost) {
+  else if (solved.name == ArmorName::outpost) {
     Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0, 0}};
-    target_ = Target(armor, t, 0.2765, 3, P0_dig);
+    target_ = Target(solved, t, 0.2765, 3, P0_dig);
   }
 
-  else if (armor.name == ArmorName::base) {
+  else if (solved.name == ArmorName::base) {
     Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0}};
-    target_ = Target(armor, t, 0.3205, 3, P0_dig);
+    target_ = Target(solved, t, 0.3205, 3, P0_dig);
   }
 
   else {
     // 普通四装甲车的半径先验较明确，收紧 r/l 初始方差，避免单板观测把半径模型拉成负值
     Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1e-3, 1e-3, 1}};
-    target_ = Target(armor, t, 0.2, 4, P0_dig);
+    target_ = Target(solved, t, 0.2, 4, P0_dig);
   }
 
   return true;
