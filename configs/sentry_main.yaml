@@ -38,14 +38,14 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
 #####-----aimer / planner 瞄准偏置参数-----#####
-yaw_offset: 1.4 # degree，自瞄 Yaw 基准偏置（1.6m 实弹微调：偏右4cm -> +1.4deg）
-pitch_offset: -1.4 # degree，下位机已加重力前馈；1.6m 实弹微调：偏上4cm -> -1.4deg
+yaw_offset: 1.1 # degree，结合 round6 慢动作复核（偏右约2-3cm -> 从0.7回调至1.1deg）
+pitch_offset: -2.5 # degree，1.65m 实弹精校（bullet_speed=16+Pitch前馈后偏上3cm -> 减1.1deg 往下压）
 camera_muzzle_vertical_offset_m: 0.085 # m，相机光轴高于枪口约8.5cm（来自fix分支标定）
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.19 # s，旋转红3实测匀速段命中误差最优滞后 ~195-200ms（0.55deg RMS）
-low_speed_delay_time: 0.19 # s，旋转红3实测匀速段命中误差最优滞后 ~195-200ms（含(1+KD)/KP+通信延迟）
+high_speed_delay_time: 0.17 # s，全额抵消云台 ~180ms 物理滞后，使真实枪口全程咬住移动装甲板
+low_speed_delay_time: 0.17 # s，配合无盲区真实命中时刻开火门限，单板连续跟打窗口达 300ms+
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05
@@ -82,7 +82,7 @@ can_interface: "can0"
 
 #####-----gimbal参数（0x5A USB CDC）-----#####
 com_port: "/dev/gimbal"
-bullet_speed_default: 22.0
+bullet_speed_default: 16.0 # m/s，M3508 5000rpm 17mm 实测近距弹速估计
 yaw_kp: 0
 yaw_kd: 0
 pitch_kp: 0

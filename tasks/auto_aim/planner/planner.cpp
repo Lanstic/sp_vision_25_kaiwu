@@ -1,5 +1,6 @@
 #include "planner.hpp"
 
+#include <algorithm>
 #include <vector>
 
 #include "tools/math_tools.hpp"
@@ -86,6 +87,42 @@ Plan Planner::plan(Target target, double bullet_speed)
     return {false};
   }
 
+  // 超高速小陀螺打中心（|w| > 5.0 rad/s）：
+  // 中低速 (<=5 rad/s) 用 0.17s 滞后全补偿追板可获得 300ms+ 单板连续跟打窗；
+  // 仅当超高速旋转云台物理追不上时，才切到稳锁旋转中心模式。
+  const auto pred_state = predicted.ekf_x();
+  const double pred_w = pred_state[7];
+  if (std::abs(pred_w) > 5.0) {
+    const double xc = pred_state[0];
+    const double yc = pred_state[2];
+    const double dist_c = std::hypot(xc, yc);
+    const double r_front = std::clamp(pred_state[8], 0.12, 0.40);
+    const double dist_front = std::max(0.3, dist_c - r_front);
+    const double z_armor = predicted_aim_xyza[2];
+    const auto center_traj = tools::Trajectory(bullet_speed, dist_front, z_armor + camera_muzzle_vertical_offset_);
+    if (!center_traj.unsolvable) {
+      const double center_yaw = tools::limit_rad(std::atan2(yc, xc) + yaw_offset_);
+      const double center_pitch = -center_traj.pitch - pitch_offset_;
+      const double pred_center_yaw = std::atan2(yc, xc);
+      const double pred_armor_rel =
+        std::abs(tools::limit_rad(predicted_aim_xyza[3] - pred_center_yaw));
+
+      debug_xyza = predicted_aim_xyza;
+      Plan plan;
+      plan.control = true;
+      plan.target_yaw = center_yaw;
+      plan.target_pitch = center_pitch;
+      plan.yaw = center_yaw;
+      plan.yaw_vel = 0.0;
+      plan.yaw_acc = 0.0;
+      plan.pitch = center_pitch;
+      plan.pitch_vel = 0.0;
+      plan.pitch_acc = 0.0;
+      plan.fire = auto_fire_ && (pred_armor_rel < 45.0 / 57.3);
+      return plan;
+    }
+  }
+
   // 红色调试框表示子弹到达时刻锁定的预测装甲板，而不是预测末端位置
   debug_xyza = predicted_aim_xyza;
 
@@ -118,9 +155,15 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
+  const double pred_center_yaw = std::atan2(pred_state[2], pred_state[0]);
+  const double pred_armor_rel =
+    std::abs(tools::limit_rad(predicted_aim_xyza[3] - pred_center_yaw));
+  constexpr double MAX_FIRE_ARMOR_ANGLE = 45.0 / 57.3;
+
   auto shoot_offset_ = 2;
   plan.fire =
     auto_fire_ &&
+    pred_armor_rel < MAX_FIRE_ARMOR_ANGLE &&
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
@@ -203,9 +246,11 @@ int Planner::armor_id(const Target & target)
   // 使用装甲板法线与车体中心方向的夹角选择正面可见板，而不是跟随每帧检测 ID
   const auto state = target.ekf_x();
   const double center_yaw = std::atan2(state[2], state[0]);
-  auto armor_score = [&](int id) {
-    return std::abs(tools::limit_rad(armors[static_cast<std::size_t>(id)][3] - center_yaw));
+  const double w = state[7];
+  auto armor_rel = [&](int id) {
+    return tools::limit_rad(armors[static_cast<std::size_t>(id)][3] - center_yaw);
   };
+  auto armor_score = [&](int id) { return std::abs(armor_rel(id)); };
 
   int best_id = 0;
   double best_score = armor_score(0);
@@ -215,6 +260,35 @@ int Planner::armor_id(const Target & target)
       best_id = i;
       best_score = score;
     }
+  }
+
+  // 旋转追板时（target 已按 delay_time=0.17s 超前 ~29 deg），
+  // 预测板转过中心 +42 deg（对应真实板约 +13 deg）时切到下一块迎面板，
+  // 云台回扫 ~180 ms 后恰好在真实板 -46 deg 处迎面接住，实现 300ms+ 完整正面跟打！
+  if (std::abs(w) > 1.0 && armors.size() >= 2) {
+    const double dir = (w > 0.0) ? 1.0 : -1.0;
+    constexpr double SPIN_LEAVE_ANGLE = 42.0 / 57.3;
+    if (locked_armor_id_ < 0 || locked_armor_id_ >= static_cast<int>(armors.size())) {
+      locked_armor_id_ = best_id;
+    }
+    const double locked_signed = armor_rel(locked_armor_id_) * dir;
+    if (locked_signed > SPIN_LEAVE_ANGLE || std::abs(locked_signed) > 75.0 / 57.3) {
+      int next_id = best_id;
+      double best_in_score = 1e9;
+      for (int i = 0; i < static_cast<int>(armors.size()); ++i) {
+        const double s_ang = armor_rel(i) * dir;
+        if (s_ang <= SPIN_LEAVE_ANGLE && s_ang > -85.0 / 57.3) {
+          // 优先选离正面中心最近且尚未离场的迎面板
+          const double cost = std::abs(s_ang);
+          if (cost < best_in_score) {
+            best_in_score = cost;
+            next_id = i;
+          }
+        }
+      }
+      locked_armor_id_ = next_id;
+    }
+    return locked_armor_id_;
   }
 
   if (locked_armor_id_ < 0 || locked_armor_id_ >= static_cast<int>(armors.size())) {

@@ -1,8 +1,10 @@
 #include <fmt/core.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 #include <thread>
@@ -19,6 +21,7 @@
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
 #include "tools/thread_safe_queue.hpp"
+#include "tools/trajectory.hpp"
 #include "tools/yaml.hpp"
 
 using namespace std::chrono_literals;
@@ -96,12 +99,15 @@ int main(int argc, char * argv[])
   auto_aim::Planner planner(config_path);
 
   const auto cfg_yaml = tools::load(config_path);
-  const double decision_speed =
-    cfg_yaml["decision_speed"] ? cfg_yaml["decision_speed"].as<double>() : 7.0;
-  const double low_speed_delay_time =
-    cfg_yaml["low_speed_delay_time"] ? cfg_yaml["low_speed_delay_time"].as<double>() : 0.0;
-  const double high_speed_delay_time =
-    cfg_yaml["high_speed_delay_time"] ? cfg_yaml["high_speed_delay_time"].as<double>() : 0.0;
+  const double yaw_offset_rad =
+    (cfg_yaml["yaw_offset"] ? cfg_yaml["yaw_offset"].as<double>() : 0.0) / 57.3;
+  const double pitch_offset_rad =
+    (cfg_yaml["pitch_offset"] ? cfg_yaml["pitch_offset"].as<double>() : 0.0) / 57.3;
+  const double cam_muzzle_z =
+    cfg_yaml["camera_muzzle_vertical_offset_m"]
+      ? cfg_yaml["camera_muzzle_vertical_offset_m"].as<double>()
+      : 0.0;
+  constexpr double TRIGGER_DELAY_S = 0.045; // 拨弹与指令传输延迟估计（约 45 ms）
 
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
@@ -113,6 +119,9 @@ int main(int argc, char * argv[])
   std::atomic<bool> latest_send_fire{false};
   std::atomic<double> latest_dyn_err_deg{0.0};
   std::atomic<double> latest_w{0.0};
+  std::mutex hit_vis_mutex;
+  bool latest_has_hit_xyza = false;
+  Eigen::Vector4d latest_hit_xyza = Eigen::Vector4d::Zero();
 
   std::atomic<bool> quit = false;
   auto plan_thread = std::thread([&]() {
@@ -145,22 +154,74 @@ int main(int argc, char * argv[])
       }
       bool send_fric = false;
       bool send_fire = false;
-      const double active_delay_s =
-        (target.has_value() && std::abs(target->ekf_x()[7]) > decision_speed)
-          ? high_speed_delay_time
-          : low_speed_delay_time;
-      const double expected_now_yaw =
-        tools::limit_rad(plan.target_yaw - active_delay_s * plan.yaw_vel);
-      const double cur_yaw_err =
-        plan.control ? std::abs(tools::limit_rad(expected_now_yaw - gs.yaw)) : 99.0;
+
+      // 真实命中时刻开火门限：直接预测“此刻开火后子弹到达时刻 (now + trigger_delay + fly_time)”
+      // 目标各块装甲板的位置，检查当前真实枪口 (gs.yaw, gs.pitch) 是否正对任意一块正面装甲板！
+      // 彻底避免把云台规划超前量混进开火判据导致朝两板之间空隙放空枪。
+      double hit_yaw_err = 99.0;
+      double hit_pitch_err = 99.0;
+      double hit_face_err = 99.0;
+      bool aim_on_ok = false;
+      bool has_best_hit = false;
+      Eigen::Vector4d best_hit_xyza = Eigen::Vector4d::Zero();
+      if (plan.control && target.has_value()) {
+        const double v_bullet = (gs.bullet_speed >= 10.0 && gs.bullet_speed <= 25.0) ? gs.bullet_speed : 16.0;
+        auto_aim::Target hit_t = *target;
+        const auto now_tp = std::chrono::steady_clock::now();
+        // 先预测到出膛时刻，再按正面距离迭代飞行时间
+        hit_t.predict(now_tp + std::chrono::microseconds(static_cast<int>(TRIGGER_DELAY_S * 1e6)));
+        const auto st0 = hit_t.ekf_x();
+        const double dist0 = std::max(0.3, std::hypot(st0[0], st0[2]) - std::clamp(st0[8], 0.12, 0.40));
+        const double fly_s = std::clamp(dist0 / v_bullet, 0.02, 0.50);
+        hit_t.predict(fly_s);
+
+        const auto st_hit = hit_t.ekf_x();
+        const double center_yaw_hit = std::atan2(st_hit[2], st_hit[0]);
+        for (const auto & xyza : hit_t.armor_xyza_list()) {
+          const double face_err = std::abs(tools::limit_rad(xyza[3] - center_yaw_hit));
+          if (face_err > 48.0 / 57.3) continue;  // 消除 90 deg 间隔四板之间的盲区，仅拒绝明显侧身板
+          const double d = std::hypot(xyza[0], xyza[1]);
+          const auto traj = tools::Trajectory(v_bullet, d, xyza[2] + cam_muzzle_z);
+          if (traj.unsolvable) continue;
+          const double req_yaw = tools::limit_rad(std::atan2(xyza[1], xyza[0]) + yaw_offset_rad);
+          const double req_pitch = -traj.pitch - pitch_offset_rad;
+          const double ye = std::abs(tools::limit_rad(req_yaw - gs.yaw));
+          const double pe = std::abs(req_pitch - gs.pitch);
+          if (ye < hit_yaw_err) {
+            hit_yaw_err = ye;
+            hit_pitch_err = pe;
+            hit_face_err = face_err;
+            best_hit_xyza = xyza;
+            has_best_hit = true;
+          }
+        }
+        const bool is_anti_spin = (std::abs(st_hit[7]) > 5.0);
+        const double center_yaw_err = std::abs(tools::limit_rad(plan.target_yaw - gs.yaw));
+        const double center_pitch_err = std::abs(plan.target_pitch - gs.pitch);
+        if (is_anti_spin) {
+          // 超高速小陀螺打中心模式 (>5 rad/s)：云台稳锁旋转中心后持续压制
+          hit_yaw_err = center_yaw_err;
+          hit_pitch_err = center_pitch_err;
+          aim_on_ok = (center_yaw_err < 2.8 / 57.3) && (center_pitch_err < 2.8 / 57.3);
+        } else {
+          // 静止与中低速追板模式 (<=5 rad/s)：滞后全补偿跟板 + 无盲区真实命中时刻开火
+          aim_on_ok = has_best_hit && (hit_yaw_err < 2.5 / 57.3) && (hit_pitch_err < 2.5 / 57.3);
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(hit_vis_mutex);
+        latest_has_hit_xyza = has_best_hit;
+        latest_hit_xyza = best_hit_xyza;
+      }
+      const double cur_yaw_err = hit_yaw_err;
 
       if (!no_control && plan.control && allow_fire) {
         if (burst_ms > 0) {
           if (!burst_done) {
-            if (!lock_timer_started && cur_yaw_err < 0.045) {
+            if (!lock_timer_started && plan.control) {
               lock_timer_started = true;
               lock_start_t = std::chrono::steady_clock::now();
-              tools::logger()->info("[CAL_SHOT] Locked on target (dyn_yaw_err={:.2f} deg). Settling 0.8s...", cur_yaw_err * 57.3);
+              tools::logger()->info("[CAL_SHOT] Locked on target (hit_yaw_err={:.2f} deg). Settling 0.8s...", cur_yaw_err * 57.3);
             }
             if (lock_timer_started) {
               double lt = tools::delta_time(std::chrono::steady_clock::now(), lock_start_t);
@@ -172,9 +233,9 @@ int main(int argc, char * argv[])
                 send_fric = true;
                 if (!logged_spinup) { logged_spinup = true; tools::logger()->info("[CAL_SHOT] Friction wheels ON (warming up {:.1f}s)...", spinup_s); }
               }
-              if (lt >= fire_start && lt < fire_end && cur_yaw_err < 0.045) {
+              if (lt >= fire_start && lt < fire_end && aim_on_ok) {
                 send_fire = true;
-                if (!logged_firing) { logged_firing = true; tools::logger()->info("[CAL_SHOT] Firing burst ({} ms)! imu_y={:.4f} plan_y={:.4f} imu_p={:.4f}({:.2f}deg) plan_p={:.4f} dyn_err={:.2f}deg", burst_ms, gs.yaw, plan.yaw, gs.pitch, gs.pitch*57.3, plan.pitch, cur_yaw_err*57.3); }
+                if (!logged_firing) { logged_firing = true; tools::logger()->info("[CAL_SHOT] Firing burst ({} ms)! imu_y={:.4f} plan_y={:.4f} imu_p={:.4f}({:.2f}deg) hit_err={:.2f}deg face={:.1f}deg", burst_ms, gs.yaw, plan.yaw, gs.pitch, gs.pitch*57.3, hit_yaw_err*57.3, hit_face_err*57.3); }
               }
               if (lt >= fric_end) {
                 burst_done = true;
@@ -184,7 +245,7 @@ int main(int argc, char * argv[])
           }
         } else {
           send_fric = true;
-          send_fire = plan.fire && (cur_yaw_err < 0.045);
+          send_fire = plan.fire && aim_on_ok;
         }
       }
 
@@ -251,8 +312,39 @@ int main(int argc, char * argv[])
   cv::Mat img;
   std::chrono::steady_clock::time_point t;
   auto last_frame_time = std::chrono::steady_clock::now();
-  cv::VideoWriter video_writer;
-  int recorded_frames = 0;
+
+  // 异步写视频线程：防止 MJPG 编码阻塞主视觉循环，保持 35+ FPS 满帧率
+  tools::ThreadSafeQueue<cv::Mat, true> video_queue(2);
+  std::atomic<bool> video_quit{false};
+  std::atomic<int> recorded_frames{0};
+  std::thread video_thread;
+  if (!save_video.empty()) {
+    video_thread = std::thread([&]() {
+      cv::VideoWriter writer;
+      while (!video_quit || !video_queue.empty()) {
+        cv::Mat frame;
+        if (!video_queue.pop(frame, 20ms)) continue;
+        if (frame.empty()) continue;
+        if (!writer.isOpened()) {
+          writer.open(save_video, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'), 30.0, frame.size());
+          if (writer.isOpened()) {
+            tools::logger()->info("[auto_aim_debug_mpc] Recording async video to {} ({}x{})",
+                                  save_video, frame.cols, frame.rows);
+          } else {
+            tools::logger()->warn("[auto_aim_debug_mpc] Failed to open video writer: {}", save_video);
+            break;
+          }
+        }
+        writer.write(frame);
+        recorded_frames++;
+      }
+      if (writer.isOpened()) {
+        writer.release();
+        tools::logger()->info("[auto_aim_debug_mpc] Saved {} async video frames to {}",
+                              recorded_frames.load(), save_video);
+      }
+    });
+  }
 
   while (!exiter.exit()) {
     camera.read(img, t);
@@ -296,6 +388,18 @@ int main(int argc, char * argv[])
         auto image_points =
           solver.reproject_armor(aim_xyza.head(3), aim_xyza[3], target.armor_type, target.name);
         tools::draw_points(vis, image_points, {0, 0, 255}, 2);
+        bool draw_hit = false;
+        Eigen::Vector4d hit_xyza;
+        {
+          std::lock_guard<std::mutex> lk(hit_vis_mutex);
+          draw_hit = latest_has_hit_xyza;
+          hit_xyza = latest_hit_xyza;
+        }
+        if (draw_hit) {
+          auto hit_pts =
+            solver.reproject_armor(hit_xyza.head(3), hit_xyza[3], target.armor_type, target.name);
+          tools::draw_points(vis, hit_pts, {255, 255, 0}, 2);  // 青色框：真实子弹到达时刻的命中目标板
+        }
       }
       auto gs_vis = gimbal.state();
       tools::draw_text(vis, fmt::format("IMU y={:.3f} p={:.3f}({:.1f}deg) armors={} fps={:.1f}",
@@ -305,25 +409,12 @@ int main(int argc, char * argv[])
       const bool is_fric = latest_send_fric.load();
       tools::draw_text(
         vis,
-        fmt::format("w={:+.2f} rad/s | dyn_err={:.2f}deg | FRIC:{} | {}",
+        fmt::format("w={:+.2f} rad/s | hit_err={:.2f}deg | FRIC:{} | {}",
                     latest_w.load(), latest_dyn_err_deg.load(),
                     is_fric ? "ON" : "OFF", is_fire ? "FIRING" : "HOLD"),
         {10, 50}, is_fire ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0), 0.6, 2);
       if (do_video) {
-        if (!video_writer.isOpened()) {
-          video_writer.open(
-            save_video, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'), 30.0, vis.size());
-          if (video_writer.isOpened()) {
-            tools::logger()->info("[auto_aim_debug_mpc] Recording video to {} ({}x{})",
-                                  save_video, vis.cols, vis.rows);
-          } else {
-            tools::logger()->warn("[auto_aim_debug_mpc] Failed to open video writer: {}", save_video);
-          }
-        }
-        if (video_writer.isOpened()) {
-          video_writer.write(vis);
-          recorded_frames++;
-        }
+        video_queue.push(vis.clone());
       }
       if (do_snap) {
         cv::imwrite(save_snap, vis);
@@ -357,10 +448,8 @@ int main(int argc, char * argv[])
     }
   }
 
-  if (video_writer.isOpened()) {
-    video_writer.release();
-    tools::logger()->info("[auto_aim_debug_mpc] Saved {} video frames to {}", recorded_frames, save_video);
-  }
+  video_quit = true;
+  if (video_thread.joinable()) video_thread.join();
   quit = true;
   if (plan_thread.joinable()) plan_thread.join();
   if (!no_control) {
