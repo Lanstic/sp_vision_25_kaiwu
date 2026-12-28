@@ -19,6 +19,7 @@
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
 #include "tools/thread_safe_queue.hpp"
+#include "tools/yaml.hpp"
 
 using namespace std::chrono_literals;
 
@@ -45,6 +46,7 @@ int main(int argc, char * argv[])
   uint16_t plot_port = 9870;
   double init_pitch = 999.0;
   std::string save_snap;
+  std::string save_video;
   int burst_ms = 0;
   double spinup_s = 5.0;
 
@@ -67,6 +69,8 @@ int main(int argc, char * argv[])
       init_pitch = std::stod(arg.substr(13));
     } else if (arg.rfind("--save-snap=", 0) == 0) {
       save_snap = arg.substr(12);
+    } else if (arg.rfind("--save-video=", 0) == 0) {
+      save_video = arg.substr(13);
     } else if (arg.rfind("--burst-ms=", 0) == 0) {
       burst_ms = std::stoi(arg.substr(11));
     } else if (arg.rfind("--spinup-s=", 0) == 0) {
@@ -91,12 +95,24 @@ int main(int argc, char * argv[])
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
+  const auto cfg_yaml = tools::load(config_path);
+  const double decision_speed =
+    cfg_yaml["decision_speed"] ? cfg_yaml["decision_speed"].as<double>() : 7.0;
+  const double low_speed_delay_time =
+    cfg_yaml["low_speed_delay_time"] ? cfg_yaml["low_speed_delay_time"].as<double>() : 0.0;
+  const double high_speed_delay_time =
+    cfg_yaml["high_speed_delay_time"] ? cfg_yaml["high_speed_delay_time"].as<double>() : 0.0;
+
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
 
   std::atomic<double> latest_fps{0.0};
   std::atomic<double> latest_detect_ms{0.0};
   std::atomic<int> latest_armor_count{0};
+  std::atomic<bool> latest_send_fric{false};
+  std::atomic<bool> latest_send_fire{false};
+  std::atomic<double> latest_dyn_err_deg{0.0};
+  std::atomic<double> latest_w{0.0};
 
   std::atomic<bool> quit = false;
   auto plan_thread = std::thread([&]() {
@@ -129,15 +145,22 @@ int main(int argc, char * argv[])
       }
       bool send_fric = false;
       bool send_fire = false;
-      const double cur_yaw_err = plan.control ? std::abs(tools::limit_rad(plan.target_yaw - gs.yaw)) : 99.0;
+      const double active_delay_s =
+        (target.has_value() && std::abs(target->ekf_x()[7]) > decision_speed)
+          ? high_speed_delay_time
+          : low_speed_delay_time;
+      const double expected_now_yaw =
+        tools::limit_rad(plan.target_yaw - active_delay_s * plan.yaw_vel);
+      const double cur_yaw_err =
+        plan.control ? std::abs(tools::limit_rad(expected_now_yaw - gs.yaw)) : 99.0;
 
       if (!no_control && plan.control && allow_fire) {
         if (burst_ms > 0) {
           if (!burst_done) {
-            if (!lock_timer_started && cur_yaw_err < 0.03) {
+            if (!lock_timer_started && cur_yaw_err < 0.045) {
               lock_timer_started = true;
               lock_start_t = std::chrono::steady_clock::now();
-              tools::logger()->info("[CAL_SHOT] Locked on target (yaw_err={:.2f} deg). Settling 1.0s...", cur_yaw_err * 57.3);
+              tools::logger()->info("[CAL_SHOT] Locked on target (dyn_yaw_err={:.2f} deg). Settling 0.8s...", cur_yaw_err * 57.3);
             }
             if (lock_timer_started) {
               double lt = tools::delta_time(std::chrono::steady_clock::now(), lock_start_t);
@@ -149,9 +172,9 @@ int main(int argc, char * argv[])
                 send_fric = true;
                 if (!logged_spinup) { logged_spinup = true; tools::logger()->info("[CAL_SHOT] Friction wheels ON (warming up {:.1f}s)...", spinup_s); }
               }
-              if (lt >= fire_start && lt < fire_end && cur_yaw_err < 0.04) {
+              if (lt >= fire_start && lt < fire_end && cur_yaw_err < 0.045) {
                 send_fire = true;
-                if (!logged_firing) { logged_firing = true; tools::logger()->info("[CAL_SHOT] Firing burst ({} ms)! imu_y={:.4f} plan_y={:.4f} imu_p={:.4f}({:.2f}deg) plan_p={:.4f}", burst_ms, gs.yaw, plan.yaw, gs.pitch, gs.pitch*57.3, plan.pitch); }
+                if (!logged_firing) { logged_firing = true; tools::logger()->info("[CAL_SHOT] Firing burst ({} ms)! imu_y={:.4f} plan_y={:.4f} imu_p={:.4f}({:.2f}deg) plan_p={:.4f} dyn_err={:.2f}deg", burst_ms, gs.yaw, plan.yaw, gs.pitch, gs.pitch*57.3, plan.pitch, cur_yaw_err*57.3); }
               }
               if (lt >= fric_end) {
                 burst_done = true;
@@ -161,9 +184,14 @@ int main(int argc, char * argv[])
           }
         } else {
           send_fric = true;
-          send_fire = plan.fire && (cur_yaw_err < 0.04);
+          send_fire = plan.fire && (cur_yaw_err < 0.045);
         }
       }
+
+      latest_send_fric = send_fric;
+      latest_send_fire = send_fire;
+      latest_dyn_err_deg = plan.control ? (cur_yaw_err * 57.3) : 99.0;
+      latest_w = target.has_value() ? target->ekf_x()[7] : 0.0;
 
       if (!no_control) {
         gimbal.send(
@@ -223,6 +251,8 @@ int main(int argc, char * argv[])
   cv::Mat img;
   std::chrono::steady_clock::time_point t;
   auto last_frame_time = std::chrono::steady_clock::now();
+  cv::VideoWriter video_writer;
+  int recorded_frames = 0;
 
   while (!exiter.exit()) {
     camera.read(img, t);
@@ -246,8 +276,9 @@ int main(int argc, char * argv[])
 
     static auto last_snap_t = std::chrono::steady_clock::now() - 10s;
     const bool do_snap = !save_snap.empty() && tools::delta_time(t_proc1, last_snap_t) >= 0.8;
-    if (!headless || do_snap) {
-      cv::Mat vis = do_snap && headless ? img.clone() : img;
+    const bool do_video = !save_video.empty();
+    if (!headless || do_snap || do_video) {
+      cv::Mat vis = (do_snap || do_video) && headless ? img.clone() : img;
       for (const auto & armor : armors) {
         tools::draw_points(vis, armor.points, {0, 255, 255}, 2);
         tools::draw_text(vis, fmt::format("{} {:.2f} {:.2f}m", auto_aim::ARMOR_NAMES[armor.name], armor.confidence, armor.xyz_in_world.norm()),
@@ -270,6 +301,30 @@ int main(int argc, char * argv[])
       tools::draw_text(vis, fmt::format("IMU y={:.3f} p={:.3f}({:.1f}deg) armors={} fps={:.1f}",
                        gs_vis.yaw, gs_vis.pitch, gs_vis.pitch * 57.3, armors.size(), latest_fps.load()),
                        {10, 25}, {255, 255, 0}, 0.55, 1);
+      const bool is_fire = latest_send_fire.load();
+      const bool is_fric = latest_send_fric.load();
+      tools::draw_text(
+        vis,
+        fmt::format("w={:+.2f} rad/s | dyn_err={:.2f}deg | FRIC:{} | {}",
+                    latest_w.load(), latest_dyn_err_deg.load(),
+                    is_fric ? "ON" : "OFF", is_fire ? "FIRING" : "HOLD"),
+        {10, 50}, is_fire ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0), 0.6, 2);
+      if (do_video) {
+        if (!video_writer.isOpened()) {
+          video_writer.open(
+            save_video, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'), 30.0, vis.size());
+          if (video_writer.isOpened()) {
+            tools::logger()->info("[auto_aim_debug_mpc] Recording video to {} ({}x{})",
+                                  save_video, vis.cols, vis.rows);
+          } else {
+            tools::logger()->warn("[auto_aim_debug_mpc] Failed to open video writer: {}", save_video);
+          }
+        }
+        if (video_writer.isOpened()) {
+          video_writer.write(vis);
+          recorded_frames++;
+        }
+      }
       if (do_snap) {
         cv::imwrite(save_snap, vis);
         last_snap_t = t_proc1;
@@ -302,6 +357,10 @@ int main(int argc, char * argv[])
     }
   }
 
+  if (video_writer.isOpened()) {
+    video_writer.release();
+    tools::logger()->info("[auto_aim_debug_mpc] Saved {} video frames to {}", recorded_frames, save_video);
+  }
   quit = true;
   if (plan_thread.joinable()) plan_thread.join();
   if (!no_control) {

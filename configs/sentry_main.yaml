@@ -38,14 +38,14 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
 #####-----aimer / planner 瞄准偏置参数-----#####
-yaw_offset: 0 # degree，自瞄 Yaw 基准偏置
-pitch_offset: 14.5 # degree，补偿重型pitch下位机无重力前馈导致的约+14.4deg静差
+yaw_offset: 1.4 # degree，自瞄 Yaw 基准偏置（1.6m 实弹微调：偏右4cm -> +1.4deg）
+pitch_offset: -1.4 # degree，下位机已加重力前馈；1.6m 实弹微调：偏上4cm -> -1.4deg
 camera_muzzle_vertical_offset_m: 0.085 # m，相机光轴高于枪口约8.5cm（来自fix分支标定）
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.0 # s
-low_speed_delay_time: 0.0 # s，planner 系统延迟补偿初值，建议配合 PlotJuggler 实调
+high_speed_delay_time: 0.19 # s，旋转红3实测匀速段命中误差最优滞后 ~195-200ms（0.55deg RMS）
+low_speed_delay_time: 0.19 # s，旋转红3实测匀速段命中误差最优滞后 ~195-200ms（含(1+KD)/KP+通信延迟）
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05
