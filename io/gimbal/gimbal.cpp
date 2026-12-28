@@ -18,7 +18,7 @@ constexpr uint8_t ROBOT_COMM_SOF = 0x5AU;
 constexpr uint8_t ROBOT_COMM_CMD_ID = 0x01U;
 constexpr uint8_t ROBOT_COMM_IMU_ID = 0x02U;
 constexpr uint8_t ROBOT_COMM_CMD_DATA_SIZE = 43U;
-constexpr uint8_t ROBOT_COMM_MAX_DATA_SIZE = 80U;
+constexpr uint8_t ROBOT_COMM_MAX_DATA_SIZE = 200U;
 
 struct __attribute__((packed)) RobotCommHeader
 {
@@ -133,33 +133,30 @@ std::string Gimbal::str(GimbalMode mode) const
 
 Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
 {
-  using Frame = std::tuple<Eigen::Quaterniond, std::chrono::steady_clock::time_point>;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (history_.empty()) return last_q_;
+  if (t <= std::get<1>(history_.front())) return std::get<0>(history_.front());
+  if (t >= std::get<1>(history_.back())) return std::get<0>(history_.back());
 
-  while (!quit_) {
-    Frame a, b;
-    if (!queue_.pop(a, std::chrono::milliseconds(100))) return Eigen::Quaterniond::Identity();
-    if (!queue_.front(b, std::chrono::milliseconds(100))) return std::get<0>(a);
-
-    auto [q_a, t_a] = a;
-    auto [q_b, t_b] = b;
-    auto t_ab = tools::delta_time(t_a, t_b);
-    auto t_ac = tools::delta_time(t_a, t);
-    auto k = t_ac / t_ab;
-    Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
-    if (t < t_a) return q_a;
-    if (!(t_a < t && t <= t_b)) continue;
-
-    return q_c;
+  // Reverse scan: t is almost always near the newest samples
+  for (size_t i = history_.size() - 1; i > 0; --i) {
+    const auto & [q_a, t_a] = history_[i - 1];
+    const auto & [q_b, t_b] = history_[i];
+    if (t_a <= t && t <= t_b) {
+      double dt_ab = std::chrono::duration<double>(t_b - t_a).count();
+      if (dt_ab <= 1e-9) return q_b;
+      double k = std::chrono::duration<double>(t - t_a).count() / dt_ab;
+      return q_a.slerp(k, q_b).normalized();
+    }
   }
-
-  return Eigen::Quaterniond::Identity();
+  return last_q_;
 }
 
 void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 {
   if (protocol_5a_) {
     send_5a(
-      VisionToGimbal.mode != 0, false, VisionToGimbal.yaw, VisionToGimbal.pitch);
+      VisionToGimbal.mode != 0, false, false, VisionToGimbal.yaw, VisionToGimbal.pitch);
     return;
   }
 
@@ -182,10 +179,10 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 
 void Gimbal::send(
   bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-  float pitch_acc)
+  float pitch_acc, bool fric_on)
 {
   if (protocol_5a_) {
-    send_5a(control, fire, yaw, pitch);
+    send_5a(control, fire, fric_on, yaw, pitch);
     return;
   }
 
@@ -206,7 +203,7 @@ void Gimbal::send(
   }
 }
 
-void Gimbal::send_5a(bool control, bool fire, float yaw, float pitch)
+void Gimbal::send_5a(bool control, bool fire, bool fric_on, float yaw, float pitch)
 {
   RobotCommControl frame{};
   frame.header.sof = ROBOT_COMM_SOF;
@@ -237,8 +234,8 @@ void Gimbal::send_5a(bool control, bool fire, float yaw, float pitch)
     frame.yaw = std::numeric_limits<float>::quiet_NaN();
   }
 
-  frame.fire = fire ? 1U : 0U;
-  frame.fric_on = 0U;
+  frame.fire = (control && fric_on && fire) ? 1U : 0U;
+  frame.fric_on = (control && fric_on) ? 1U : 0U;
   frame.tracking = 0U;
 
   // CRC8 覆盖帧头前三字节，CRC16 覆盖除末尾校验外的整帧
@@ -323,11 +320,14 @@ void Gimbal::read_thread()
         const auto receive_time = std::chrono::steady_clock::now();
         const Eigen::Quaterniond attitude =
           euler_to_quaternion(imu.yaw, imu.pitch, imu.roll).normalized();
-        queue_.push({attitude, receive_time});
-
         std::lock_guard<std::mutex> lock(mutex_);
+        history_.push_back({attitude, receive_time});
+        if (history_.size() > 250) history_.pop_front();
+        last_q_ = attitude;
         state_.yaw = imu.yaw;
-        state_.yaw_vel = imu.yaw_vel;
+        // sentry_ctrl send_imu() maps gyro[0](wx)->yaw_vel and gyro[2](wz)->roll_vel;
+        // recover world-aligned yaw rate using gimbal_task.c formula: cos(p)*wz - sin(p)*wx
+        state_.yaw_vel = std::cos(imu.pitch) * imu.roll_vel - std::sin(imu.pitch) * imu.yaw_vel;
         state_.pitch = imu.pitch;
         state_.pitch_vel = imu.pitch_vel;
         state_.bullet_speed = bullet_speed_default_;
@@ -368,9 +368,9 @@ void Gimbal::read_thread()
 
     error_count = 0;
     Eigen::Quaterniond q(rx_data_.q[0], rx_data_.q[1], rx_data_.q[2], rx_data_.q[3]);
-    queue_.push({q, t});
-
     std::lock_guard<std::mutex> lock(mutex_);
+    history_.push_back({q, t});
+    if (history_.size() > 250) history_.pop_front();
 
     state_.yaw = rx_data_.yaw;
     state_.yaw_vel = rx_data_.yaw_vel;
@@ -415,7 +415,7 @@ void Gimbal::reconnect()
 
     try {
       serial_.open();  // 尝试重新打开
-      queue_.clear();
+      { std::lock_guard<std::mutex> lock(mutex_); history_.clear(); }
       tools::logger()->info("[Gimbal] Reconnected serial successfully.");
       break;
     } catch (const std::exception & e) {

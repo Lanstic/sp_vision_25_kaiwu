@@ -4,6 +4,7 @@
 #include <Eigen/Geometry>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -77,7 +78,7 @@ public:
 
   void send(
     bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-    float pitch_acc);
+    float pitch_acc, bool fric_on = false);
 
   void send(io::VisionToGimbal VisionToGimbal);
 
@@ -93,8 +94,8 @@ private:
 
   GimbalMode mode_ = GimbalMode::IDLE;
   GimbalState state_{};
-  tools::ThreadSafeQueue<std::tuple<Eigen::Quaterniond, std::chrono::steady_clock::time_point>>
-    queue_{1000};
+  Eigen::Quaterniond last_q_ = Eigen::Quaterniond::Identity();
+  std::deque<std::tuple<Eigen::Quaterniond, std::chrono::steady_clock::time_point>> history_;
 
   // 检测到下位机 0x5A 协议后置位，后续改用该协议收发云台数据
   std::atomic<bool> protocol_5a_ = false;
@@ -102,7 +103,7 @@ private:
   float bullet_speed_default_ = 22.0f;
 
   bool read(uint8_t * buffer, size_t size);
-  void send_5a(bool control, bool fire, float yaw, float pitch);
+  void send_5a(bool control, bool fire, bool fric_on, float yaw, float pitch);
   void read_thread();
   void reconnect();
 };

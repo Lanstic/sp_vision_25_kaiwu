@@ -53,6 +53,7 @@ private:
   int armor_num_;
   int switch_count_;
   int update_count_;
+  unsigned int seen_armor_ids_ = 0U;
 
   bool is_switch_, is_converged_;
 

@@ -1,0 +1,105 @@
+# 基于 main 分支 2026-12-14 实测内参 + 手眼标定外参（与 configs/standard3.yaml 一致）
+# 结合 Jetson Orin Nano (CPU推理)、fix分支瞄准标定参数与 2026-12-29 实机云台动力学辨识结果整理
+enemy_color: "red"
+# enemy_color: "blue"
+
+#####-----神经网络参数-----#####
+yolo_name: yolov5
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+device: CPU
+min_confidence: 0.7
+use_traditional: true
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+use_roi: false
+
+#####-----传统方法参数-----#####
+threshold: 150
+max_angle_error: 45 # degree
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25 # degree
+
+#####-----tracker参数-----#####
+min_detect_count: 1
+max_temp_lost_count: 15
+outpost_max_temp_lost_count: 75
+
+#####-----aimer / planner 瞄准偏置参数-----#####
+yaw_offset: 0 # degree，自瞄 Yaw 基准偏置
+pitch_offset: 14.5 # degree，补偿重型pitch下位机无重力前馈导致的约+14.4deg静差
+camera_muzzle_vertical_offset_m: 0.085 # m，相机光轴高于枪口约8.5cm（来自fix分支标定）
+comming_angle: 55 # degree
+leaving_angle: 20 # degree
+decision_speed: 7 # rad/s
+high_speed_delay_time: 0.0 # s
+low_speed_delay_time: 0.0 # s，planner 系统延迟补偿初值，建议配合 PlotJuggler 实调
+
+#####-----预测稳定性参数-----#####
+prediction_linear_deadband: 0.05
+prediction_linear_full_speed: 0.25
+prediction_angular_deadband: 0.08
+prediction_angular_full_speed: 0.30
+
+#####-----shooter参数（安全默认关闭自动发射）-----#####
+first_tolerance: 3 # degree
+second_tolerance: 2 # degree
+judge_distance: 2 # m
+auto_fire: false # 安全默认关闭，开启实弹发射前需人工确认并加 --allow-fire
+
+#####-----海康工业相机参数 (MV-CS004-10UC 720x540)-----#####
+camera_name: "hikrobot"
+exposure_ms: 5.0
+gain: 16.9
+vid_pid: "2bdf:0001"
+
+#####-----手眼标定与相机内参（2026-12-14 实测，勿随意手改）-----#####
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+# 720x540 实拍标定内参，重投影误差 0.0621px
+camera_matrix: [889.35414803811602, 0, 363.23913129477671, 0, 897.00131101616387, 252.83544926795125, 0, 0, 1]
+distort_coeffs: [-0.080614750415514011, 0.16001542524843859, -0.004526871524926545, 0.0019445340966962904, 0]
+# 2026-12-14 手眼标定结果，相机相对理想安装角 yaw0.61 pitch5.19 roll0.24 degree
+R_camera2gimbal: [-0.010306855224365696, 0.090407193089159524, 0.99585154926481068, -0.99993798457698846, 0.0032695902323391923, -0.010645974817896628, -0.0042184991993319935, -0.99589951763089646, 0.090367887255669022]
+t_camera2gimbal: [0.11420047514637587, -0.014498779217838579, 0.096454066273598038]
+
+#####-----cboard参数（保留字段，0x5A串口不读取）-----#####
+quaternion_canid: 0x100
+bullet_speed_canid: 0x101
+send_canid: 0xff
+can_interface: "can0"
+
+#####-----gimbal参数（0x5A USB CDC）-----#####
+com_port: "/dev/gimbal"
+bullet_speed_default: 22.0
+yaw_kp: 0
+yaw_kd: 0
+pitch_kp: 0
+pitch_kd: 0
+
+#####-----planner (TinyMPC)-----#####
+# 结合 URDF 转动惯量 (J_yaw=0.0523 kg*m^2 -> 峰值~22.9 rad/s^2) 与 12-29 实机0.6rad阶跃实测 (26.6 rad/s^2)
+fire_thresh: 0.0035
+max_yaw_acc: 25
+Q_yaw: [9e6, 0]
+R_yaw: [1]
+
+max_pitch_acc: 50
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+
+#####-----buff参数-----#####
+model: "assets/yolo11_buff_int8.xml"
+fire_gap_time: 0.700
+predict_time: 0.120

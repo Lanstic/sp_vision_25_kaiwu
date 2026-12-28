@@ -1,0 +1,112 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<root>
+ <tabbed_widget parent="main_window" name="Main Window">
+  <Tab tab_name="Yaw Tracking (MPC)" containers="1">
+   <Container>
+    <DockSplitter sizes="0.34;0.33;0.33" count="3" orientation="-">
+     <DockArea name="Yaw Angle (rad): Target vs Plan vs Gimbal">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#ff7f0e" name="/autoaim/telemetry/yaw_target/position"/>
+       <curve color="#17becf" name="/autoaim/telemetry/yaw_plan/position"/>
+       <curve color="#d62728" name="/autoaim/telemetry/yaw_gimbal/position"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw Velocity (rad/s): Plan vs Gimbal">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#bcbd22" name="/autoaim/telemetry/yaw_plan/velocity"/>
+       <curve color="#1f77b4" name="/autoaim/telemetry/yaw_gimbal/velocity"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw Error (rad) &amp; Plan Acc (rad/s^2) &amp; Control">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#d62728" name="/autoaim/telemetry/yaw_gimbal/effort"/>
+       <curve color="#1ac938" name="/autoaim/telemetry/yaw_plan/effort"/>
+       <curve color="#9467bd" name="/autoaim/telemetry/fire_status/effort"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab tab_name="Pitch Tracking (MPC)" containers="1">
+   <Container>
+    <DockSplitter sizes="0.34;0.33;0.33" count="3" orientation="-">
+     <DockArea name="Pitch Angle (rad): Target vs Plan vs Gimbal">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#ff7f0e" name="/autoaim/telemetry/pitch_target/position"/>
+       <curve color="#f14cc1" name="/autoaim/telemetry/pitch_plan/position"/>
+       <curve color="#1f77b4" name="/autoaim/telemetry/pitch_gimbal/position"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch Velocity (rad/s): Plan vs Gimbal">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#9467bd" name="/autoaim/telemetry/pitch_plan/velocity"/>
+       <curve color="#bcbd22" name="/autoaim/telemetry/pitch_gimbal/velocity"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch Error (rad) &amp; Plan Acc (rad/s^2)">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#d62728" name="/autoaim/telemetry/pitch_gimbal/effort"/>
+       <curve color="#17becf" name="/autoaim/telemetry/pitch_plan/effort"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab tab_name="Target EKF, Fire &amp; Perf" containers="1">
+   <Container>
+    <DockSplitter sizes="0.34;0.33;0.33" count="3" orientation="-">
+     <DockArea name="Target Spin w (rad/s) &amp; Target Z / Vz">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#1f77b4" name="/autoaim/telemetry/target_state/effort"/>
+       <curve color="#2ca02c" name="/autoaim/telemetry/target_state/position"/>
+       <curve color="#ff7f0e" name="/autoaim/telemetry/target_state/velocity"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Fire Decision (fire / fired / control)">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#d62728" name="/autoaim/telemetry/fire_status/position"/>
+       <curve color="#1ac938" name="/autoaim/telemetry/fire_status/velocity"/>
+       <curve color="#17becf" name="/autoaim/telemetry/fire_status/effort"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pipeline Perf: FPS, Detect ms, Armor Count">
+      <plot flip_y="false" mode="TimeSeries" flip_x="false" style="Lines">
+       <limitY/>
+       <curve color="#17becf" name="/autoaim/telemetry/perf/position"/>
+       <curve color="#ff7f0e" name="/autoaim/telemetry/perf/velocity"/>
+       <curve color="#9467bd" name="/autoaim/telemetry/perf/effort"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <currentTabIndex index="0"/>
+ </tabbed_widget>
+ <use_relative_time_offset enabled="1"/>
+ <Plugins>
+  <plugin ID="DataLoad CSV"/>
+  <plugin ID="DataLoad MCAP"/>
+  <plugin ID="DataLoad ROS2 bags"/>
+  <plugin ID="ROS2 Topic Subscriber">
+   <use_header_stamp value="false"/>
+   <discard_large_arrays value="true"/>
+   <max_array_size value="100"/>
+   <boolean_strings_to_number value="true"/>
+   <remove_suffix_from_strings value="true"/>
+   <selected_topics value="/autoaim/telemetry"/>
+  </plugin>
+  <plugin ID="UDP Server"/>
+ </Plugins>
+ <previouslyLoaded_Datafiles/>
+ <previouslyLoaded_Streamer name="ROS2 Topic Subscriber"/>
+ <customMathEquations/>
+ <snippets/>
+</root>

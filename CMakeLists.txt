@@ -129,3 +129,5 @@ if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_
 else()
     message(STATUS "ROS2 environment not found, skipping ROS2-related code.")
 endif()
+add_executable(diag_world_stability tests/diag_world_stability.cpp)
+target_link_libraries(diag_world_stability ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)

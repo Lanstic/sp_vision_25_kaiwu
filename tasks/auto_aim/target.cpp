@@ -192,7 +192,8 @@ void Target::update(const Armor & armor)
     });
 
   // 取前3个distance最小的装甲板
-  for (int i = 0; i < 3; i++) {
+  int search_count = std::min(3, static_cast<int>(xyza_i_list.size()));
+  for (int i = 0; i < search_count; i++) {
     const auto & xyza = xyza_i_list[i].first;
     Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
     auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
@@ -215,6 +216,7 @@ void Target::update(const Armor & armor)
   if (is_switch_) switch_count_++;
 
   last_id = id;
+  seen_armor_ids_ |= (1U << static_cast<unsigned>(id));
   update_count_++;
 
   update_ypda(armor, id);
@@ -277,7 +279,9 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 bool Target::diverged() const
 {
   auto r_ok = ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5;
-  auto l_ok = ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5;
+  bool seen_multiple = seen_armor_ids_ != 0U && (seen_armor_ids_ & (seen_armor_ids_ - 1U)) != 0U;
+  bool check_opposite = armor_num_ != 4 || seen_multiple;
+  auto l_ok = !check_opposite || (ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5);
 
   if (r_ok && l_ok) return false;
 

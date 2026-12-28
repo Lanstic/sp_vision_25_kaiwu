@@ -15,6 +15,8 @@ Planner::Planner(const std::string & config_path)
   auto yaml = tools::load(config_path);
   yaw_offset_ = tools::read<double>(yaml, "yaw_offset") / 57.3;
   pitch_offset_ = tools::read<double>(yaml, "pitch_offset") / 57.3;
+  if (yaml["camera_muzzle_vertical_offset_m"]) camera_muzzle_vertical_offset_ = yaml["camera_muzzle_vertical_offset_m"].as<double>();
+  if (yaml["auto_fire"]) auto_fire_ = yaml["auto_fire"].as<bool>();
   fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
   decision_speed_ = tools::read<double>(yaml, "decision_speed");
   high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
@@ -40,6 +42,8 @@ Planner::Planner(const std::string & config_path)
   setup_yaw_solver(config_path);
   setup_pitch_solver(config_path);
 }
+
+Planner::~Planner() = default;
 
 Plan Planner::plan(Target target, double bullet_speed)
 {
@@ -116,6 +120,7 @@ Plan Planner::plan(Target target, double bullet_speed)
 
   auto shoot_offset_ = 2;
   plan.fire =
+    auto_fire_ &&
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
@@ -238,7 +243,7 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, int id, double b
   const auto xyz = xyza.head<3>();
   const double distance = xyz.head<2>().norm();
   const double azim = std::atan2(xyz.y(), xyz.x());
-  const auto bullet_traj = tools::Trajectory(bullet_speed, distance, xyz.z());
+  const auto bullet_traj = tools::Trajectory(bullet_speed, distance, xyz.z() + camera_muzzle_vertical_offset_);
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
   return {tools::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
