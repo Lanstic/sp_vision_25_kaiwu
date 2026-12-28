@@ -1,5 +1,6 @@
 #include "gimbal.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -156,7 +157,8 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 {
   if (protocol_5a_) {
     send_5a(
-      VisionToGimbal.mode != 0, false, false, VisionToGimbal.yaw, VisionToGimbal.pitch);
+      VisionToGimbal.mode != 0, false, false, VisionToGimbal.yaw, VisionToGimbal.pitch,
+      VisionToGimbal.yaw_vel, VisionToGimbal.pitch_vel);
     return;
   }
 
@@ -182,7 +184,7 @@ void Gimbal::send(
   float pitch_acc, bool fric_on)
 {
   if (protocol_5a_) {
-    send_5a(control, fire, fric_on, yaw, pitch);
+    send_5a(control, fire, fric_on, yaw, pitch, yaw_vel, pitch_vel);
     return;
   }
 
@@ -203,7 +205,8 @@ void Gimbal::send(
   }
 }
 
-void Gimbal::send_5a(bool control, bool fire, bool fric_on, float yaw, float pitch)
+void Gimbal::send_5a(
+  bool control, bool fire, bool fric_on, float yaw, float pitch, float yaw_vel, float pitch_vel)
 {
   RobotCommControl frame{};
   frame.header.sof = ROBOT_COMM_SOF;
@@ -216,13 +219,15 @@ void Gimbal::send_5a(bool control, bool fire, bool fric_on, float yaw, float pit
     static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
   if (frame.timestamp == 0U) frame.timestamp = 1U;
 
-  // 自瞄程序不接管底盘，速度字段保持为零，避免串口云台控制影响底盘
+  // 自瞄程序不接管底盘，速度字段保持为零；复用未使用的 chassis_yaw / chassis_pitch 传递云台速度前馈 (rad/s)
   frame.vx = 0.0F;
   frame.vy = 0.0F;
   frame.wz = 0.0F;
   frame.chassis_roll = 0.0F;
-  frame.chassis_pitch = 0.0F;
-  frame.chassis_yaw = 0.0F;
+  frame.chassis_pitch =
+    (control && std::isfinite(pitch_vel)) ? std::clamp(pitch_vel, -10.0F, 10.0F) : 0.0F;
+  frame.chassis_yaw =
+    (control && std::isfinite(yaw_vel)) ? std::clamp(yaw_vel, -10.0F, 10.0F) : 0.0F;
   frame.leg_length = 0.0F;
 
   if (control) {

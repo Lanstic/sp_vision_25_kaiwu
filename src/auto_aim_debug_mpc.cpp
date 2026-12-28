@@ -155,9 +155,11 @@ int main(int argc, char * argv[])
       bool send_fric = false;
       bool send_fire = false;
 
-      // 真实命中时刻开火门限：直接预测“此刻开火后子弹到达时刻 (now + trigger_delay + fly_time)”
-      // 目标各块装甲板的位置，检查当前真实枪口 (gs.yaw, gs.pitch) 是否正对任意一块正面装甲板！
-      // 彻底避免把云台规划超前量混进开火判据导致朝两板之间空隙放空枪。
+      // 真实命中时刻开火门限：
+      // 1) 开火判据：预测“此刻下发开火后，弹丸于 t_exit = now + TRIGGER_DELAY_S 出膛并飞行 fly_s 命中”时
+      //    的装甲板位置，与云台在 t_exit 时刻的预计指向 (gs + gs_vel * TRIGGER_DELAY_S) 对比！
+      // 2) 青色框可视化：绘制“此刻出膛弹丸飞行 fly_s 后的命中靶位 (now + fly_s)”，
+      //    与当前相机帧中心（枪口当前指向 gs）严格同刻对应。
       double hit_yaw_err = 99.0;
       double hit_pitch_err = 99.0;
       double hit_face_err = 99.0;
@@ -166,14 +168,18 @@ int main(int argc, char * argv[])
       Eigen::Vector4d best_hit_xyza = Eigen::Vector4d::Zero();
       if (plan.control && target.has_value()) {
         const double v_bullet = (gs.bullet_speed >= 10.0 && gs.bullet_speed <= 25.0) ? gs.bullet_speed : 16.0;
-        auto_aim::Target hit_t = *target;
         const auto now_tp = std::chrono::steady_clock::now();
-        // 先预测到出膛时刻，再按正面距离迭代飞行时间
+        auto_aim::Target hit_t = *target;
         hit_t.predict(now_tp + std::chrono::microseconds(static_cast<int>(TRIGGER_DELAY_S * 1e6)));
         const auto st0 = hit_t.ekf_x();
         const double dist0 = std::max(0.3, std::hypot(st0[0], st0[2]) - std::clamp(st0[8], 0.12, 0.40));
         const double fly_s = std::clamp(dist0 / v_bullet, 0.02, 0.50);
         hit_t.predict(fly_s);
+
+        const double exit_yaw = tools::limit_rad(
+          gs.yaw + std::clamp(static_cast<double>(gs.yaw_vel), -6.0, 6.0) * TRIGGER_DELAY_S);
+        const double exit_pitch =
+          gs.pitch + std::clamp(static_cast<double>(gs.pitch_vel), -6.0, 6.0) * TRIGGER_DELAY_S;
 
         const auto st_hit = hit_t.ekf_x();
         const double center_yaw_hit = std::atan2(st_hit[2], st_hit[0]);
@@ -185,16 +191,36 @@ int main(int argc, char * argv[])
           if (traj.unsolvable) continue;
           const double req_yaw = tools::limit_rad(std::atan2(xyza[1], xyza[0]) + yaw_offset_rad);
           const double req_pitch = -traj.pitch - pitch_offset_rad;
-          const double ye = std::abs(tools::limit_rad(req_yaw - gs.yaw));
-          const double pe = std::abs(req_pitch - gs.pitch);
+          const double ye = std::abs(tools::limit_rad(req_yaw - exit_yaw));
+          const double pe = std::abs(req_pitch - exit_pitch);
           if (ye < hit_yaw_err) {
             hit_yaw_err = ye;
             hit_pitch_err = pe;
             hit_face_err = face_err;
-            best_hit_xyza = xyza;
             has_best_hit = true;
           }
         }
+
+        // 可视化青色框：now + fly_s 时刻离膛命中靶位（与当前画面中心严格同刻）
+        auto_aim::Target vis_t = *target;
+        vis_t.predict(now_tp);
+        vis_t.predict(fly_s);
+        const auto st_vis = vis_t.ekf_x();
+        const double center_yaw_vis = std::atan2(st_vis[2], st_vis[0]);
+        double vis_best_ye = 99.0;
+        bool has_vis_hit = false;
+        for (const auto & xyza : vis_t.armor_xyza_list()) {
+          const double face_err = std::abs(tools::limit_rad(xyza[3] - center_yaw_vis));
+          if (face_err > 48.0 / 57.3) continue;
+          const double req_yaw = tools::limit_rad(std::atan2(xyza[1], xyza[0]) + yaw_offset_rad);
+          const double ye = std::abs(tools::limit_rad(req_yaw - gs.yaw));
+          if (ye < vis_best_ye) {
+            vis_best_ye = ye;
+            best_hit_xyza = xyza;
+            has_vis_hit = true;
+          }
+        }
+        has_best_hit = has_best_hit && has_vis_hit;
         const bool is_anti_spin = (std::abs(st_hit[7]) > 5.0);
         const double center_yaw_err = std::abs(tools::limit_rad(plan.target_yaw - gs.yaw));
         const double center_pitch_err = std::abs(plan.target_pitch - gs.pitch);
@@ -204,8 +230,14 @@ int main(int argc, char * argv[])
           hit_pitch_err = center_pitch_err;
           aim_on_ok = (center_yaw_err < 2.8 / 57.3) && (center_pitch_err < 2.8 / 57.3);
         } else {
-          // 静止与中低速追板模式 (<=5 rad/s)：滞后全补偿跟板 + 无盲区真实命中时刻开火
-          aim_on_ok = has_best_hit && (hit_yaw_err < 2.5 / 57.3) && (hit_pitch_err < 2.5 / 57.3);
+          // 静止与中低速追板模式 (<=5 rad/s)：速度前馈跟板 + 出膛角真实命中时刻开火；
+          // 叠加“当前帧青色框偏角 < 3.0 deg”与“角速度差 < 35 deg/s”双保护，
+          // 彻底过滤换板高速回扫（+40~+70 deg/s）尚未刹稳时的抢跑弹。
+          const bool slew_settled =
+            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 35.0 / 57.3) &&
+            (vis_best_ye < 3.0 / 57.3);
+          aim_on_ok = has_best_hit && slew_settled &&
+                      (hit_yaw_err < 2.5 / 57.3) && (hit_pitch_err < 2.5 / 57.3);
         }
       }
       {

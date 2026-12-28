@@ -262,12 +262,12 @@ int Planner::armor_id(const Target & target)
     }
   }
 
-  // 旋转追板时（target 已按 delay_time=0.17s 超前 ~29 deg），
-  // 预测板转过中心 +42 deg（对应真实板约 +13 deg）时切到下一块迎面板，
-  // 云台回扫 ~180 ms 后恰好在真实板 -46 deg 处迎面接住，实现 300ms+ 完整正面跟打！
+  // 旋转追板时（开启速度前馈后 delay_time=0.075s，target 仅超前 ~11 deg），
+  // 预测板转过中心 +28 deg（对应弹丸命中时刻约 +40~45 deg）时切到下一块迎面板，
+  // 加强内环后云台快速回扫接住迎面板，实现全程正面连续跟打！
   if (std::abs(w) > 1.0 && armors.size() >= 2) {
     const double dir = (w > 0.0) ? 1.0 : -1.0;
-    constexpr double SPIN_LEAVE_ANGLE = 42.0 / 57.3;
+    constexpr double SPIN_LEAVE_ANGLE = 28.0 / 57.3;
     if (locked_armor_id_ < 0 || locked_armor_id_ >= static_cast<int>(armors.size())) {
       locked_armor_id_ = best_id;
     }
