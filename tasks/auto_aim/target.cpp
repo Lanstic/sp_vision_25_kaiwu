@@ -232,16 +232,26 @@ void Target::update_ypda(const Armor & armor, int id)
   // Eigen::VectorXd R_dig{{4e-3, 4e-3, 1, 9e-2}};
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
+  double dist_var = log(std::abs(delta_angle) + 1) + 1;
   double angle_var = log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2;
-  // 稳定旋转期间若 PnP optimize_yaw 发生平面镜像翻转（观测板面角突跳 >35°），
-  // 对角度观测噪声大幅降权，保留位置观测同时防止 EKF 角速度 w 被单帧掰回 0。
+  // 稳定旋转期间：
+  // 1) 若 PnP optimize_yaw 发生平面镜像翻转（观测板面角残差 >30°），将角观测方差降权 25x；
+  // 2) 若出现中度 PnP 近缩（比正面预测距离偏近 >0.35m），对深度与板面角同步降权，
+  //    保留高精度 2D 方位角 (yaw, pitch) 观测不断流，同时防止 EKF 角速度 w 被掰回 0。
   const double pred_angle = tools::limit_rad(ekf_.x[6] + id * 2 * CV_PI / armor_num_);
   const double angle_res = std::abs(tools::limit_rad(armor.ypr_in_world[0] - pred_angle));
-  if (convergened() && std::abs(ekf_.x[7]) > 0.8 && angle_res > 35.0 / 57.3) {
-    angle_var *= 25.0;
+  const double pred_front_d =
+    std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - std::clamp(ekf_.x[8], 0.15, 0.36));
+  if (convergened() && std::abs(ekf_.x[7]) > 0.8) {
+    if (angle_res > 30.0 / 57.3) {
+      angle_var *= 25.0;
+    }
+    if (armor.ypd_in_world[2] < pred_front_d - 0.35) {
+      dist_var *= 6.0;
+      angle_var *= 10.0;
+    }
   }
-  Eigen::VectorXd R_dig{
-    {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1, angle_var}};
+  Eigen::VectorXd R_dig{{4e-3, 4e-3, dist_var, angle_var}};
 
   //测量过程噪声偏差的方差
   Eigen::MatrixXd R = R_dig.asDiagonal();

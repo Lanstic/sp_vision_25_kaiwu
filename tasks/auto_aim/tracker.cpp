@@ -2,6 +2,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <tuple>
 
 #include "tools/logger.hpp"
@@ -284,6 +285,8 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   int close_rejected_count = 0;
   const auto x_pred = target_.ekf_x();
   const double pred_d = std::hypot(x_pred[0], x_pred[2], x_pred[4]);
+  const double pred_r = std::clamp(x_pred[8], 0.15, 0.36);
+  const double pred_front_d = std::max(0.4, pred_d - pred_r);
   const bool check_depth_outlier = (state_ == "tracking" || state_ == "temp_lost") && pred_d > 0.5;
 
   for (auto & armor : armors) {
@@ -303,11 +306,11 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
       const double obs_face_err = std::abs(tools::limit_rad(armor.ypr_in_world[0] - center_yaw));
       const bool far_outlier = d_over > std::max(0.75, 0.22 * pred_d);
       const bool oblique_outlier = (obs_face_err > 58.0 / 57.3 && d_err > 0.45);
-      // 突近畸变拦截（如 3.45m 单帧突缩至 2.70m 会诱发 optimize_yaw 镜像掰角拽垮 EKF w）；
-      // 仅在 tracking 且连续突近 < 4 帧时拒收，保留真实贴脸逼近的防锁死恢复路径。
+      // 突近硬拒收改按正面装甲板预测距离 pred_front_d = pred_d - r 对齐（且放宽到 25% / 0.75m），
+      // 杜绝把真实近距正面板误杀饿死 EKF；中度近缩交给 Target::update_ypda 的 R 降权吸收。
       const bool close_outlier = (state_ == "tracking") &&
-                                 (d_over < -std::max(0.55, 0.18 * pred_d)) &&
-                                 (close_outlier_streak_ < 4);
+                                 (obs_d < pred_front_d - std::max(0.75, 0.25 * pred_front_d)) &&
+                                 (close_outlier_streak_ < 3);
       if (far_outlier || oblique_outlier || close_outlier) {
         if (close_outlier) close_rejected_count++;
         tools::logger()->debug(
