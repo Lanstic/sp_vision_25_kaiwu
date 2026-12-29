@@ -234,6 +234,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
 
   auto & armor = armors.front();
   solver_.solve(armor);
+  close_outlier_streak_ = 0;
 
   // 根据兵种优化初始化参数
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -280,6 +281,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   if (found_count == 0) return false;
 
   int updated_count = 0;
+  int close_rejected_count = 0;
   const auto x_pred = target_.ekf_x();
   const double pred_d = std::hypot(x_pred[0], x_pred[2], x_pred[4]);
   const bool check_depth_outlier = (state_ == "tracking" || state_ == "temp_lost") && pred_d > 0.5;
@@ -299,19 +301,30 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
       const double d_err = std::abs(d_over);
       const double center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
       const double obs_face_err = std::abs(tools::limit_rad(armor.ypr_in_world[0] - center_yaw));
-      // 单边拒收 PnP 畸变偏远（如 3.2m 突跳到 4.6~4.9m）及大倾角侧板测距跳变，
-      // 不误拒更近的清晰正面板（避免 EKF 偏远时锁死恢复路径）。
-      if (d_over > std::max(0.75, 0.22 * pred_d) ||
-          (obs_face_err > 58.0 / 57.3 && d_err > 0.45)) {
+      const bool far_outlier = d_over > std::max(0.75, 0.22 * pred_d);
+      const bool oblique_outlier = (obs_face_err > 58.0 / 57.3 && d_err > 0.45);
+      // 突近畸变拦截（如 3.45m 单帧突缩至 2.70m 会诱发 optimize_yaw 镜像掰角拽垮 EKF w）；
+      // 仅在 tracking 且连续突近 < 4 帧时拒收，保留真实贴脸逼近的防锁死恢复路径。
+      const bool close_outlier = (state_ == "tracking") &&
+                                 (d_over < -std::max(0.55, 0.18 * pred_d)) &&
+                                 (close_outlier_streak_ < 4);
+      if (far_outlier || oblique_outlier || close_outlier) {
+        if (close_outlier) close_rejected_count++;
         tools::logger()->debug(
-          "[Tracker] Reject PnP outlier: obs_d={:.2f}m pred_d={:.2f}m face={:.1f}deg",
-          obs_d, pred_d, obs_face_err * 57.3);
+          "[Tracker] Reject PnP outlier: obs_d={:.2f}m pred_d={:.2f}m face={:.1f}deg{}",
+          obs_d, pred_d, obs_face_err * 57.3, close_outlier ? " (close)" : "");
         continue;
       }
     }
 
     target_.update(armor);
     updated_count++;
+  }
+
+  if (updated_count > 0) {
+    close_outlier_streak_ = 0;
+  } else if (close_rejected_count > 0) {
+    close_outlier_streak_++;
   }
 
   return updated_count > 0;

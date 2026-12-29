@@ -232,9 +232,16 @@ void Target::update_ypda(const Armor & armor, int id)
   // Eigen::VectorXd R_dig{{4e-3, 4e-3, 1, 9e-2}};
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
+  double angle_var = log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2;
+  // 稳定旋转期间若 PnP optimize_yaw 发生平面镜像翻转（观测板面角突跳 >35°），
+  // 对角度观测噪声大幅降权，保留位置观测同时防止 EKF 角速度 w 被单帧掰回 0。
+  const double pred_angle = tools::limit_rad(ekf_.x[6] + id * 2 * CV_PI / armor_num_);
+  const double angle_res = std::abs(tools::limit_rad(armor.ypr_in_world[0] - pred_angle));
+  if (convergened() && std::abs(ekf_.x[7]) > 0.8 && angle_res > 35.0 / 57.3) {
+    angle_var *= 25.0;
+  }
   Eigen::VectorXd R_dig{
-    {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1,
-     log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2}};
+    {4e-3, 4e-3, log(std::abs(delta_angle) + 1) + 1, angle_var}};
 
   //测量过程噪声偏差的方差
   Eigen::MatrixXd R = R_dig.asDiagonal();
