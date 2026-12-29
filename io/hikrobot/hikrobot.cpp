@@ -88,6 +88,7 @@ void HikRobot::capture_start()
   set_float_value("ExposureTime", exposure_us_);
   set_float_value("Gain", gain_);
   MV_CC_SetFrameRate(handle_, 150);
+  MV_CC_SetGrabStrategy(handle_, MV_GrabStrategy_LatestImagesOnly);
 
   ret = MV_CC_StartGrabbing(handle_);
   if (ret != MV_OK) {

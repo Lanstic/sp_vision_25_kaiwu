@@ -256,8 +256,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
-    target_ = Target(armor, t, 0.2, 4, P0_dig);
+    // 收紧初始线速度方差 (64->9) 与几何尺寸先验 (r/l/h: 1->0.02/0.0025/0.0025)，
+    // 防止起锁或单板抖动把旋转运动误归为车体中心横移或吹爆长短轴 l 产生悬空幽灵框。
+    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 9, 0.4, 100, 0.02, 0.0025, 0.0025}};
+    target_ = Target(armor, t, 0.25, 4, P0_dig);
   }
 
   return true;
@@ -293,11 +295,13 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
     if (check_depth_outlier) {
       const double obs_d = armor.ypd_in_world[2];
-      const double d_err = std::abs(obs_d - pred_d);
+      const double d_over = obs_d - pred_d;
+      const double d_err = std::abs(d_over);
       const double center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
       const double obs_face_err = std::abs(tools::limit_rad(armor.ypr_in_world[0] - center_yaw));
-      // 拒收极端斜角侧板或单帧 PnP 测距畸变（如 3.2m 突跳到 4.6m），避免拉偏 EKF 中心与半径
-      if (d_err > std::max(0.75, 0.22 * pred_d) ||
+      // 单边拒收 PnP 畸变偏远（如 3.2m 突跳到 4.6~4.9m）及大倾角侧板测距跳变，
+      // 不误拒更近的清晰正面板（避免 EKF 偏远时锁死恢复路径）。
+      if (d_over > std::max(0.75, 0.22 * pred_d) ||
           (obs_face_err > 58.0 / 57.3 && d_err > 0.45)) {
         tools::logger()->debug(
           "[Tracker] Reject PnP outlier: obs_d={:.2f}m pred_d={:.2f}m face={:.1f}deg",

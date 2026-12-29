@@ -234,13 +234,37 @@ int main(int argc, char * argv[])
                       (center_yaw_err < 2.8 / 57.3) && (center_pitch_err < 2.8 / 57.3);
         } else {
           // 静止与中低速追板模式 (<=5 rad/s)：速度前馈跟板 + 出膛角真实命中时刻开火；
-          // 叠加“防丢板盲扫（连续丢板>=4帧锁火，重见2帧恢复）”+“当前青色框 < 2.2 deg”
-          // +“角速度差 < 25 deg/s”+“出膛 yaw 误差 < 1.8 deg”四重保护，彻底滤除空地盲扫与换板毛刺弹。
+          // 1) 防丢板盲扫（连续丢板>=4帧锁火，重见2帧恢复）
+          // 2) 云台跟上规划轨迹（plan.target_yaw 误差 < 1.6 deg，角速度差 < 25 deg/s）
+          // 3) 换板前预停火（|w|>1.2 时，planner 锁定板转过中心 +20 deg 即提前 ~50ms 停拨，
+          //    在 planner 于 +28 deg 换板回扫前刹停拨弹盘，消除拖尾弹打进中心空档）
+          bool pre_switch_ok = true;
+          const double w_now = st_hit[7];
+          if (std::abs(w_now) > 1.2) {
+            const double dir = (w_now > 0.0) ? 1.0 : -1.0;
+            const double plan_center_yaw = std::atan2(st_hit[2], st_hit[0]);
+            // 1) 命中时刻法向角（debug_xyza 位于 now+delay+fly_s）：只打迎面/正对 (-42°~+18°)，
+            //    算上 ~50ms 拨弹/出膛余弹惯性，最后一发余弹抵达时仍 <= +26°，彻底杜绝打向即将消失的背转板；
+            // 2) 换板判据时刻角（now+delay）：在 planner +2 deg 换板前提前停拨 (<-2 deg)。
+            const double impact_signed =
+              tools::limit_rad(planner.debug_xyza[3] - plan_center_yaw) * dir;
+            const double switch_angle =
+              tools::limit_rad(planner.debug_xyza[3] - w_now * fly_s - plan_center_yaw) * dir;
+            pre_switch_ok = (switch_angle > -65.0 / 57.3) &&
+                            (switch_angle < -2.0 / 57.3) &&
+                            (impact_signed > -42.0 / 57.3) &&
+                            (impact_signed < 18.0 / 57.3);
+          }
           const bool slew_settled =
-            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 25.0 / 57.3) &&
-            (vis_best_ye < 2.2 / 57.3);
-          aim_on_ok = (!latest_blind_locked.load()) && has_best_hit && slew_settled &&
-                      (hit_yaw_err < 1.8 / 57.3) && (hit_pitch_err < 2.5 / 57.3);
+            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 22.0 / 57.3) &&
+            (center_yaw_err < 1.25 / 57.3);
+          const bool raw_aim_ok = (!latest_blind_locked.load()) && has_best_hit && pre_switch_ok &&
+                                  slew_settled && (hit_yaw_err < 2.2 / 57.3) &&
+                                  (hit_pitch_err < 2.5 / 57.3);
+          // 20ms (2 tick) 稳态消抖：滤除换板瞬间 0~10ms 瞬态毛刺点射
+          static int aim_ok_streak = 0;
+          aim_ok_streak = raw_aim_ok ? std::min(aim_ok_streak + 1, 10) : 0;
+          aim_on_ok = (aim_ok_streak >= 2);
         }
       }
       {
@@ -290,8 +314,12 @@ int main(int argc, char * argv[])
       latest_w = target.has_value() ? target->ekf_x()[7] : 0.0;
 
       if (!no_control) {
+        // 下位机外环 gyro_cmd = 11*err - 0.30*motor_gyro + 1.0*vel_ff；
+        // 上位机发送 1.40x yaw_vel 前馈直接抵消 -0.30 外环阻尼与滑环阻力，消除跟板斜坡滞后。
+        const float ff_yaw_vel =
+          std::clamp(static_cast<float>(plan.yaw_vel * 1.40), -10.0F, 10.0F);
         gimbal.send(
-          send_control, send_fire, cmd_yaw, plan.yaw_vel, plan.yaw_acc,
+          send_control, send_fire, cmd_yaw, ff_yaw_vel, plan.yaw_acc,
           cmd_pitch, plan.pitch_vel, plan.pitch_acc, send_fric);
       }
 

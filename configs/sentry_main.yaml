@@ -44,8 +44,8 @@ camera_muzzle_vertical_offset_m: 0.0 # m，t_camera2gimbal.z(+0.0965m)已在solv
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.075 # s，开启0x5A速度前馈+加强速度内环后实测群延迟~68ms + 通信周期~7ms
-low_speed_delay_time: 0.075 # s，0~1Hz近零过冲恒定群延迟，配合精准出膛角开火门限全程咬死装甲板
+high_speed_delay_time: 0.080 # s，round21实测0.130s偏超前~3.5-4cm(落离场侧灯条)，回调-50ms拉回白3正心
+low_speed_delay_time: 0.080 # s，配合1.40x前馈零斜坡滞后与迎面窗口，全速段居中命中白3中心
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05

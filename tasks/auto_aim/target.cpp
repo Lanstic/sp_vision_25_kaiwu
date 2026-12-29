@@ -1,5 +1,6 @@
 #include "target.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -110,8 +111,10 @@ void Target::predict(double dt)
     v1 = 10;   // 前哨站加速度方差
     v2 = 0.1;  // 前哨站角加速度方差
   } else {
-    v1 = 100;  // 加速度方差
-    v2 = 400;  // 角加速度方差
+    // 适配 Jetson CPU ~28 FPS (dt≈0.036s)：原 100/400 为百帧级参数，在 28 FPS 下单步 dt^2*v2 放大 ~20x；
+    // 同时保持 v2 > v1 (30 vs 10)，防止 EKF 将单板旋转/测距抖动错归为车体中心高速横移。
+    v1 = 10;  // 线加速度方差 (σ_a ≈ 3.16 m/s^2)
+    v2 = 30;  // 角加速度方差 (σ_α ≈ 5.48 rad/s^2)
   }
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
@@ -258,6 +261,16 @@ void Target::update_ypda(const Armor & armor, int id)
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
 
   ekf_.update(z, H, R, h, z_subtract);
+
+  // 物理尺寸限幅：常规/哨兵/英雄车体半径在 0.15~0.36m，长短轴差 |l| 与高低差 |h| 不超过 ±0.10m，
+  // 杜绝单块板 PnP 跳变把 r1 压扁至 0.08m、r2 吹爆至 0.48m 产生悬空“幽灵预测框”。
+  if (name != ArmorName::outpost && name != ArmorName::base) {
+    ekf_.x[8] = std::clamp(ekf_.x[8], 0.15, 0.36);
+    ekf_.x[9] = std::clamp(ekf_.x[9], -0.10, 0.10);
+    ekf_.x[10] = std::clamp(ekf_.x[10], -0.10, 0.10);
+    if (ekf_.x[8] + ekf_.x[9] < 0.15) ekf_.x[9] = 0.15 - ekf_.x[8];
+    if (ekf_.x[8] + ekf_.x[9] > 0.36) ekf_.x[9] = 0.36 - ekf_.x[8];
+  }
 }
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }

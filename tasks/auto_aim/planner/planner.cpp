@@ -262,12 +262,11 @@ int Planner::armor_id(const Target & target)
     }
   }
 
-  // 旋转追板时（开启速度前馈后 delay_time=0.075s，target 仅超前 ~11 deg），
-  // 预测板转过中心 +28 deg（对应弹丸命中时刻约 +40~45 deg）时切到下一块迎面板，
-  // 加强内环后云台快速回扫接住迎面板，实现全程正面连续跟打！
+  // 旋转追板时：在 +2 deg 即果断切到下一块迎面板（-88 deg），彻底放弃即将背转消失的装甲板；
+  // 云台快速回扫接住迎面板后，弹丸飞行期间装甲板越转越正，命中面宽最大！
   if (std::abs(w) > 1.0 && armors.size() >= 2) {
     const double dir = (w > 0.0) ? 1.0 : -1.0;
-    constexpr double SPIN_LEAVE_ANGLE = 28.0 / 57.3;
+    constexpr double SPIN_LEAVE_ANGLE = 2.0 / 57.3;
     if (locked_armor_id_ < 0 || locked_armor_id_ >= static_cast<int>(armors.size())) {
       locked_armor_id_ = best_id;
     }
@@ -277,7 +276,7 @@ int Planner::armor_id(const Target & target)
       double best_in_score = 1e9;
       for (int i = 0; i < static_cast<int>(armors.size()); ++i) {
         const double s_ang = armor_rel(i) * dir;
-        if (s_ang <= SPIN_LEAVE_ANGLE && s_ang > -85.0 / 57.3) {
+        if (s_ang <= SPIN_LEAVE_ANGLE && s_ang > -105.0 / 57.3) {
           // 优先选离正面中心最近且尚未离场的迎面板
           const double cost = std::abs(s_ang);
           if (cost < best_in_score) {
