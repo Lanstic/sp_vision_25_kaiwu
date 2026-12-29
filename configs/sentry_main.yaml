@@ -38,9 +38,9 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
 #####-----aimer / planner 瞄准偏置参数-----#####
-yaw_offset: 1.1 # degree，结合 round6 慢动作复核（偏右约2-3cm -> 从0.7回调至1.1deg）
-pitch_offset: -2.5 # degree，1.65m 实弹精校（bullet_speed=16+Pitch前馈后偏上3cm -> 减1.1deg 往下压）
-camera_muzzle_vertical_offset_m: 0.085 # m，相机光轴高于枪口约8.5cm（来自fix分支标定）
+yaw_offset: 0.75 # degree，换荧光充能模块后 2.62m(-1.7cm) 与 3.55m(-2.0cm) 一致偏左0.35deg -> 1.1->0.75deg
+pitch_offset: 0.0 # degree，移除重复叠加的 camera_muzzle_vertical_offset_m 后跨距离归零(2.62m/3.55m均在±1cm内)
+camera_muzzle_vertical_offset_m: 0.0 # m，t_camera2gimbal.z(+0.0965m)已在solver中下移至枪口高度，避免重复补偿导致远距偏低
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s

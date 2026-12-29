@@ -247,7 +247,7 @@ int main(int argc, char * argv[])
       }
       const double cur_yaw_err = hit_yaw_err;
 
-      if (!no_control && plan.control && allow_fire) {
+      if (!no_control && allow_fire) {
         if (burst_ms > 0) {
           if (!burst_done) {
             if (!lock_timer_started && plan.control) {
@@ -265,7 +265,7 @@ int main(int argc, char * argv[])
                 send_fric = true;
                 if (!logged_spinup) { logged_spinup = true; tools::logger()->info("[CAL_SHOT] Friction wheels ON (warming up {:.1f}s)...", spinup_s); }
               }
-              if (lt >= fire_start && lt < fire_end && aim_on_ok) {
+              if (plan.control && lt >= fire_start && lt < fire_end && aim_on_ok) {
                 send_fire = true;
                 if (!logged_firing) { logged_firing = true; tools::logger()->info("[CAL_SHOT] Firing burst ({} ms)! imu_y={:.4f} plan_y={:.4f} imu_p={:.4f}({:.2f}deg) hit_err={:.2f}deg face={:.1f}deg", burst_ms, gs.yaw, plan.yaw, gs.pitch, gs.pitch*57.3, hit_yaw_err*57.3, hit_face_err*57.3); }
               }
@@ -277,7 +277,7 @@ int main(int argc, char * argv[])
           }
         } else {
           send_fric = true;
-          send_fire = plan.fire && aim_on_ok;
+          send_fire = plan.control && plan.fire && aim_on_ok;
         }
       }
 
