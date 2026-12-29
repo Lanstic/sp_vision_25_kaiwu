@@ -277,6 +277,11 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   if (found_count == 0) return false;
 
+  int updated_count = 0;
+  const auto x_pred = target_.ekf_x();
+  const double pred_d = std::hypot(x_pred[0], x_pred[2], x_pred[4]);
+  const bool check_depth_outlier = (state_ == "tracking" || state_ == "temp_lost") && pred_d > 0.5;
+
   for (auto & armor : armors) {
     if (
       armor.name != target_.name || armor.type != target_.armor_type
@@ -286,10 +291,26 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
     solver_.solve(armor);
 
+    if (check_depth_outlier) {
+      const double obs_d = armor.ypd_in_world[2];
+      const double d_err = std::abs(obs_d - pred_d);
+      const double center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
+      const double obs_face_err = std::abs(tools::limit_rad(armor.ypr_in_world[0] - center_yaw));
+      // 拒收极端斜角侧板或单帧 PnP 测距畸变（如 3.2m 突跳到 4.6m），避免拉偏 EKF 中心与半径
+      if (d_err > std::max(0.75, 0.22 * pred_d) ||
+          (obs_face_err > 58.0 / 57.3 && d_err > 0.45)) {
+        tools::logger()->debug(
+          "[Tracker] Reject PnP outlier: obs_d={:.2f}m pred_d={:.2f}m face={:.1f}deg",
+          obs_d, pred_d, obs_face_err * 57.3);
+        continue;
+      }
+    }
+
     target_.update(armor);
+    updated_count++;
   }
 
-  return true;
+  return updated_count > 0;
 }
 
 }  // namespace auto_aim

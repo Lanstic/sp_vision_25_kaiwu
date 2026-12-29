@@ -115,6 +115,8 @@ int main(int argc, char * argv[])
   std::atomic<double> latest_fps{0.0};
   std::atomic<double> latest_detect_ms{0.0};
   std::atomic<int> latest_armor_count{0};
+  std::atomic<int> latest_lost_frames{0};
+  std::atomic<bool> latest_blind_locked{false};
   std::atomic<bool> latest_send_fric{false};
   std::atomic<bool> latest_send_fire{false};
   std::atomic<double> latest_dyn_err_deg{0.0};
@@ -228,16 +230,17 @@ int main(int argc, char * argv[])
           // 超高速小陀螺打中心模式 (>5 rad/s)：云台稳锁旋转中心后持续压制
           hit_yaw_err = center_yaw_err;
           hit_pitch_err = center_pitch_err;
-          aim_on_ok = (center_yaw_err < 2.8 / 57.3) && (center_pitch_err < 2.8 / 57.3);
+          aim_on_ok = (!latest_blind_locked.load()) &&
+                      (center_yaw_err < 2.8 / 57.3) && (center_pitch_err < 2.8 / 57.3);
         } else {
           // 静止与中低速追板模式 (<=5 rad/s)：速度前馈跟板 + 出膛角真实命中时刻开火；
-          // 叠加“当前帧青色框偏角 < 3.0 deg”与“角速度差 < 35 deg/s”双保护，
-          // 彻底过滤换板高速回扫（+40~+70 deg/s）尚未刹稳时的抢跑弹。
+          // 叠加“防丢板盲扫（连续丢板>=4帧锁火，重见2帧恢复）”+“当前青色框 < 2.2 deg”
+          // +“角速度差 < 25 deg/s”+“出膛 yaw 误差 < 1.8 deg”四重保护，彻底滤除空地盲扫与换板毛刺弹。
           const bool slew_settled =
-            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 35.0 / 57.3) &&
-            (vis_best_ye < 3.0 / 57.3);
-          aim_on_ok = has_best_hit && slew_settled &&
-                      (hit_yaw_err < 2.5 / 57.3) && (hit_pitch_err < 2.5 / 57.3);
+            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 25.0 / 57.3) &&
+            (vis_best_ye < 2.2 / 57.3);
+          aim_on_ok = (!latest_blind_locked.load()) && has_best_hit && slew_settled &&
+                      (hit_yaw_err < 1.8 / 57.3) && (hit_pitch_err < 2.5 / 57.3);
         }
       }
       {
@@ -334,6 +337,7 @@ int main(int argc, char * argv[])
       data["fps"] = latest_fps.load();
       data["detect_ms"] = latest_detect_ms.load();
       data["armor_count"] = latest_armor_count.load();
+      data["blind_locked"] = latest_blind_locked.load() ? 1 : 0;
 
       plotter.plot(data);
 
@@ -390,6 +394,22 @@ int main(int argc, char * argv[])
       target_queue.push(targets.front());
     else
       target_queue.push(std::nullopt);
+
+    // 丢板盲扫迟滞保护：允许 1~3 帧弹丸飞过瞬时遮挡不停火；连续 >=4 帧无有效装甲板观测则锁火，
+    // 等重新看到有效观测连续 2 帧（让 EKF 拉正中心）后再恢复开火。
+    static int lost_streak = 0;
+    static int seen_streak = 0;
+    const bool valid_obs = (!targets.empty()) && (tracker.state() == "tracking");
+    if (valid_obs) {
+      lost_streak = 0;
+      seen_streak++;
+      if (seen_streak >= 2) latest_blind_locked = false;
+    } else {
+      seen_streak = 0;
+      lost_streak++;
+      if (lost_streak >= 4) latest_blind_locked = true;
+    }
+    latest_lost_frames = lost_streak;
 
     auto t_proc1 = std::chrono::steady_clock::now();
     double dt_frame = tools::delta_time(t_proc1, last_frame_time);
