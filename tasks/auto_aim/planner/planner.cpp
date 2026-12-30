@@ -76,49 +76,116 @@ Plan Planner::plan(Target target, double bullet_speed)
   predicted.predict(fly_time);
   const Eigen::Vector4d predicted_aim_xyza = armor_xyza(predicted, id);
 
-  // 2. Get trajectory
+  // 2. Get multi-plate preview trajectory (Yaw + Pitch dual-axis TinyMPC!)
   double yaw0;
   Trajectory traj;
   try {
     yaw0 = aim(predicted, id, bullet_speed)(0);
-    traj = get_trajectory(predicted, id, yaw0, bullet_speed);
+    traj = get_trajectory(target, fly_time, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     return {false};
   }
 
-  // 超高速小陀螺打中心（|w| > 5.0 rad/s）：
-  // 中低速 (<=5 rad/s) 用 0.17s 滞后全补偿追板可获得 300ms+ 单板连续跟打窗；
-  // 仅当超高速旋转云台物理追不上时，才切到稳锁旋转中心模式。
+  // 超高速小陀螺打中心（|w| > 5.6 rad/s）：
+  // 中低速 (<=5.6 rad/s) 用双轴多板 Preview-MPC + Hybrid AccFF 连续追板；
+  // 仅当超高速旋转云台物理追不上时，切到 Yaw 锁旋转中心（带平移角速度前馈）+ Pitch 同步双层错落高度的相位点射。
   const auto pred_state = predicted.ekf_x();
   const double pred_w = pred_state[7];
-  if (std::abs(pred_w) > 5.0) {
+  if (std::abs(pred_w) > 5.6) {
     const double xc = pred_state[0];
     const double yc = pred_state[2];
-    const double dist_c = std::hypot(xc, yc);
-    const double r_front = std::clamp(pred_state[8], 0.12, 0.40);
-    const double dist_front = std::max(0.3, dist_c - r_front);
-    const double z_armor = predicted_aim_xyza[2];
-    const auto center_traj = tools::Trajectory(bullet_speed, dist_front, z_armor + camera_muzzle_vertical_offset_);
-    if (!center_traj.unsolvable) {
-      const double center_yaw = tools::limit_rad(std::atan2(yc, xc) + yaw_offset_);
-      const double center_pitch = -center_traj.pitch - pitch_offset_;
+    const double vx = pred_state[1];
+    const double vy = pred_state[3];
+    const double dist_sq = std::max(0.09, xc * xc + yc * yc);
+    const double dist_c = std::sqrt(dist_sq);
+    const double r_avg = std::clamp(pred_state[8] + 0.5 * pred_state[9], 0.14, 0.38);
+    const double dist_front = std::max(0.3, dist_c - r_avg);
+    const double center_yaw = tools::limit_rad(std::atan2(yc, xc) + yaw_offset_);
+    const double center_yaw_vel = std::clamp((xc * vy - yc * vx) / dist_sq, -6.0, 6.0);
+
+    // 构造 Pitch 锁中心多高同步参考轨迹（兼容如 27sentry_v2 的高低错层双高度装甲板）
+    Eigen::Matrix<double, 2, HORIZON> pitch_ref = Eigen::Matrix<double, 2, HORIZON>::Zero();
+    bool pitch_ok = true;
+    Target t_p = target;
+    t_p.predict(-DT * HALF_HORIZON + fly_time);
+    for (int i = 0; i < HORIZON; ++i) {
+      const auto st_k = t_p.ekf_x();
+      const double cy_k = std::atan2(st_k[2], st_k[0]);
+      const auto arms_k = t_p.armor_xyza_list();
+      int fi = 0;
+      double best_abs = 1e9;
+      for (int j = 0; j < static_cast<int>(arms_k.size()); ++j) {
+        const double ae = std::abs(tools::limit_rad(arms_k[static_cast<std::size_t>(j)][3] - cy_k));
+        if (ae < best_abs) {
+          best_abs = ae;
+          fi = j;
+        }
+      }
+      const auto & af = arms_k[static_cast<std::size_t>(fi)];
+      const double df = std::max(0.3, af.head<2>().norm());
+      const auto tr_k = tools::Trajectory(bullet_speed, df, af[2] + camera_muzzle_vertical_offset_);
+      if (tr_k.unsolvable) {
+        pitch_ok = false;
+        break;
+      }
+      pitch_ref(0, i) = -tr_k.pitch - pitch_offset_;
+      t_p.predict(DT);
+    }
+
+    if (pitch_ok) {
+      std::vector<double> dp0;
+      dp0.reserve(5);
+      for (int k = 0; k < 5; ++k) dp0.push_back((pitch_ref(0, k + 1) - pitch_ref(0, k)) / DT);
+      std::sort(dp0.begin(), dp0.end());
+      Eigen::VectorXd xp0(2);
+      xp0 << pitch_ref(0, 0), dp0[dp0.size() / 2];
+      tiny_set_x0(pitch_solver_, xp0);
+      pitch_solver_->work->Xref = pitch_ref;
+      tiny_solve(pitch_solver_);
+
+      // 相位点射门控：仅在正面板过中心 ±12° 窗口内放行（避开探出全向轮挡弹）
       const double pred_center_yaw = std::atan2(yc, xc);
-      const double pred_armor_rel =
-        std::abs(tools::limit_rad(predicted_aim_xyza[3] - pred_center_yaw));
+      double min_front_rel = 1e9;
+      for (const auto & a_imp : predicted.armor_xyza_list()) {
+        const double ar = std::abs(tools::limit_rad(a_imp[3] - pred_center_yaw));
+        if (ar < min_front_rel) min_front_rel = ar;
+      }
 
       debug_xyza = predicted_aim_xyza;
       Plan plan;
       plan.control = true;
-      plan.target_yaw = center_yaw;
-      plan.target_pitch = center_pitch;
-      plan.yaw = center_yaw;
-      plan.yaw_vel = 0.0;
-      plan.yaw_acc = 0.0;
-      plan.pitch = center_pitch;
-      plan.pitch_vel = 0.0;
-      plan.pitch_acc = 0.0;
-      plan.fire = auto_fire_ && (pred_armor_rel < 45.0 / 57.3);
+      plan.target_yaw = static_cast<float>(center_yaw);
+      plan.target_pitch = static_cast<float>(pitch_ref(0, HALF_HORIZON));
+      plan.yaw = static_cast<float>(center_yaw);
+      plan.yaw_vel = static_cast<float>(center_yaw_vel);
+      plan.yaw_acc = 0.0F;
+      plan.pitch = static_cast<float>(pitch_solver_->work->x(0, HALF_HORIZON));
+      plan.pitch_vel = static_cast<float>(pitch_solver_->work->x(1, HALF_HORIZON));
+      plan.pitch_acc = static_cast<float>(pitch_solver_->work->u(0, HALF_HORIZON));
+      plan.fire = auto_fire_ && (min_front_rel < 12.0 / 57.3);
+      return plan;
+    }
+
+    const auto center_traj = tools::Trajectory(
+      bullet_speed, dist_front, predicted_aim_xyza[2] + camera_muzzle_vertical_offset_);
+    if (!center_traj.unsolvable) {
+      const double center_pitch = -center_traj.pitch - pitch_offset_;
+      const double pred_center_yaw = std::atan2(yc, xc);
+      const double pred_armor_rel =
+        std::abs(tools::limit_rad(predicted_aim_xyza[3] - pred_center_yaw));
+      debug_xyza = predicted_aim_xyza;
+      Plan plan;
+      plan.control = true;
+      plan.target_yaw = static_cast<float>(center_yaw);
+      plan.target_pitch = static_cast<float>(center_pitch);
+      plan.yaw = static_cast<float>(center_yaw);
+      plan.yaw_vel = static_cast<float>(center_yaw_vel);
+      plan.yaw_acc = 0.0F;
+      plan.pitch = static_cast<float>(center_pitch);
+      plan.pitch_vel = 0.0F;
+      plan.pitch_acc = 0.0F;
+      plan.fire = auto_fire_ && (pred_armor_rel < 12.0 / 57.3);
       return plan;
     }
   }
@@ -126,16 +193,26 @@ Plan Planner::plan(Target target, double bullet_speed)
   // 红色调试框表示子弹到达时刻锁定的预测装甲板，而不是预测末端位置
   debug_xyza = predicted_aim_xyza;
 
-  // 3. Solve yaw
+  // 3. Solve yaw (use jump-free median initial velocity so plate switches near k=0 don't spike x0!)
+  std::vector<double> dy0, dp0;
+  dy0.reserve(5);
+  dp0.reserve(5);
+  for (int k = 0; k < 5; ++k) {
+    dy0.push_back(tools::limit_rad(traj(0, k + 1) - traj(0, k)) / DT);
+    dp0.push_back((traj(2, k + 1) - traj(2, k)) / DT);
+  }
+  std::sort(dy0.begin(), dy0.end());
+  std::sort(dp0.begin(), dp0.end());
+
   Eigen::VectorXd x0(2);
-  x0 << traj(0, 0), traj(1, 0);
+  x0 << traj(0, 0), dy0[dy0.size() / 2];
   tiny_set_x0(yaw_solver_, x0);
 
   yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
   tiny_solve(yaw_solver_);
 
   // 4. Solve pitch
-  x0 << traj(2, 0), traj(3, 0);
+  x0 << traj(2, 0), dp0[dp0.size() / 2];
   tiny_set_x0(pitch_solver_, x0);
 
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
@@ -160,14 +237,21 @@ Plan Planner::plan(Target target, double bullet_speed)
     std::abs(tools::limit_rad(predicted_aim_xyza[3] - pred_center_yaw));
   constexpr double MAX_FIRE_ARMOR_ANGLE = 45.0 / 57.3;
 
-  auto shoot_offset_ = 2;
+  // README Sec 4.4 前瞻开火门控：同时校验当前点 (HALF_HORIZON) 与 +40ms 前瞻点 (HALF_HORIZON + 4)
+  // 处规划轨迹与目标参考的偏差，防止切板前瞻拐弯初期误放余弹。
+  constexpr int SHOOT_LOOKAHEAD = 4;
+  const double err_now = std::hypot(
+    traj(0, HALF_HORIZON) - yaw_solver_->work->x(0, HALF_HORIZON),
+    traj(2, HALF_HORIZON) - pitch_solver_->work->x(0, HALF_HORIZON));
+  const double err_la = std::hypot(
+    traj(0, HALF_HORIZON + SHOOT_LOOKAHEAD) -
+      yaw_solver_->work->x(0, HALF_HORIZON + SHOOT_LOOKAHEAD),
+    traj(2, HALF_HORIZON + SHOOT_LOOKAHEAD) -
+      pitch_solver_->work->x(0, HALF_HORIZON + SHOOT_LOOKAHEAD));
   plan.fire =
     auto_fire_ &&
     pred_armor_rel < MAX_FIRE_ARMOR_ANGLE &&
-    std::hypot(
-      traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
-      traj(2, HALF_HORIZON + shoot_offset_) -
-        pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+    std::max(err_now, err_la) < fire_thresh_;
   return plan;
 }
 
@@ -238,12 +322,11 @@ void Planner::setup_pitch_solver(const std::string & config_path)
   pitch_solver_->settings->max_iter = 10;
 }
 
-int Planner::armor_id(const Target & target)
+int Planner::select_horizon_armor_id(const Target & target, int prev_id) const
 {
   const auto armors = target.armor_xyza_list();
   if (armors.empty()) return 0;
 
-  // 使用装甲板法线与车体中心方向的夹角选择正面可见板，而不是跟随每帧检测 ID
   const auto state = target.ekf_x();
   const double center_yaw = std::atan2(state[2], state[0]);
   const double w = state[7];
@@ -262,22 +345,17 @@ int Planner::armor_id(const Target & target)
     }
   }
 
-  // 旋转追板时：在 +2 deg 即果断切到下一块迎面板（-88 deg），彻底放弃即将背转消失的装甲板；
-  // 云台快速回扫接住迎面板后，弹丸飞行期间装甲板越转越正，命中面宽最大！
   if (std::abs(w) > 1.0 && armors.size() >= 2) {
     const double dir = (w > 0.0) ? 1.0 : -1.0;
-    constexpr double SPIN_LEAVE_ANGLE = 2.0 / 57.3;
-    if (locked_armor_id_ < 0 || locked_armor_id_ >= static_cast<int>(armors.size())) {
-      locked_armor_id_ = best_id;
-    }
-    const double locked_signed = armor_rel(locked_armor_id_) * dir;
-    if (locked_signed > SPIN_LEAVE_ANGLE || std::abs(locked_signed) > 75.0 / 57.3) {
+    const double leave_angle = (std::abs(w) < 3.8 ? 2.0 : 7.0) / 57.3;
+    int cur_id = (prev_id >= 0 && prev_id < static_cast<int>(armors.size())) ? prev_id : best_id;
+    const double locked_signed = armor_rel(cur_id) * dir;
+    if (locked_signed > leave_angle || std::abs(locked_signed) > 75.0 / 57.3) {
       int next_id = best_id;
       double best_in_score = 1e9;
       for (int i = 0; i < static_cast<int>(armors.size()); ++i) {
         const double s_ang = armor_rel(i) * dir;
-        if (s_ang <= SPIN_LEAVE_ANGLE && s_ang > -105.0 / 57.3) {
-          // 优先选离正面中心最近且尚未离场的迎面板
+        if (s_ang <= leave_angle && s_ang > -105.0 / 57.3) {
           const double cost = std::abs(s_ang);
           if (cost < best_in_score) {
             best_in_score = cost;
@@ -285,22 +363,20 @@ int Planner::armor_id(const Target & target)
           }
         }
       }
-      locked_armor_id_ = next_id;
+      cur_id = next_id;
     }
-    return locked_armor_id_;
+    return cur_id;
   }
 
-  if (locked_armor_id_ < 0 || locked_armor_id_ >= static_cast<int>(armors.size())) {
-    locked_armor_id_ = best_id;
-    return locked_armor_id_;
-  }
+  if (prev_id < 0 || prev_id >= static_cast<int>(armors.size())) return best_id;
+  const double locked_score = armor_score(prev_id);
+  if (locked_score > 75.0 / 57.3 || best_score + 12.0 / 57.3 < locked_score) return best_id;
+  return prev_id;
+}
 
-  const double locked_score = armor_score(locked_armor_id_);
-  constexpr double MAX_VISIBLE_ANGLE = 75.0 / 57.3;
-  constexpr double SWITCH_MARGIN = 12.0 / 57.3;
-  if (locked_score > MAX_VISIBLE_ANGLE || best_score + SWITCH_MARGIN < locked_score) {
-    locked_armor_id_ = best_id;
-  }
+int Planner::armor_id(const Target & target)
+{
+  locked_armor_id_ = select_horizon_armor_id(target, locked_armor_id_);
   return locked_armor_id_;
 }
 
@@ -323,19 +399,31 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, int id, double b
 }
 
 Trajectory Planner::get_trajectory(
-  Target & target, int id, double yaw0, double bullet_speed)
+  const Target & base_target, double fly_time, double yaw0, double bullet_speed)
 {
   Trajectory traj;
 
-  target.predict(-DT * (HALF_HORIZON + 1));
-  auto yaw_pitch_last = aim(target, id, bullet_speed);
+  // 在完整预测时域 [-0.5s, +0.5s] 内按步自动切换装甲板，恢复双轴 Preview-MPC 前瞻规划：
+  // 切板前平滑提前减速回扫 (Yaw) 并提前预抬/压枪口适应高低错层装甲板 (Pitch)。
+  Target t_sw = base_target;
+  t_sw.predict(-DT * (HALF_HORIZON + 1));
+  int sid = select_horizon_armor_id(t_sw, -1);
+  Target t_hit = t_sw;
+  t_hit.predict(fly_time);
+  auto yaw_pitch_last = aim(t_hit, sid, bullet_speed);
 
-  target.predict(DT);  // [0] = -HALF_HORIZON * DT -> [HHALF_HORIZON] = 0
-  auto yaw_pitch = aim(target, id, bullet_speed);
+  t_sw.predict(DT);
+  sid = select_horizon_armor_id(t_sw, sid);
+  t_hit = t_sw;
+  t_hit.predict(fly_time);
+  auto yaw_pitch = aim(t_hit, sid, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
-    target.predict(DT);
-    auto yaw_pitch_next = aim(target, id, bullet_speed);
+    t_sw.predict(DT);
+    sid = select_horizon_armor_id(t_sw, sid);
+    t_hit = t_sw;
+    t_hit.predict(fly_time);
+    auto yaw_pitch_next = aim(t_hit, sid, bullet_speed);
 
     auto yaw_vel = tools::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
     auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);

@@ -60,9 +60,11 @@ private:
   void setup_pitch_solver(const std::string & config_path);
 
   int armor_id(const Target & target);
+  int select_horizon_armor_id(const Target & target, int prev_id) const;
   Eigen::Vector4d armor_xyza(const Target & target, int id) const;
   Eigen::Matrix<double, 2, 1> aim(const Target & target, int id, double bullet_speed);
-  Trajectory get_trajectory(Target & target, int id, double yaw0, double bullet_speed);
+  Trajectory get_trajectory(
+    const Target & base_target, double fly_time, double yaw0, double bullet_speed);
 };
 
 }  // namespace auto_aim

@@ -105,7 +105,7 @@ private:
   bool read(uint8_t * buffer, size_t size);
   void send_5a(
     bool control, bool fire, bool fric_on, float yaw, float pitch, float yaw_vel = 0.0f,
-    float pitch_vel = 0.0f);
+    float pitch_vel = 0.0f, float yaw_acc = 0.0f, float pitch_acc = 0.0f);
   void read_thread();
   void reconnect();
 };

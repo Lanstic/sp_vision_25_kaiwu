@@ -44,8 +44,8 @@ camera_muzzle_vertical_offset_m: 0.0 # m，t_camera2gimbal.z(+0.0965m)已在solv
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.088 # s，v24/round23实测稳定w=-2.72后0.100s略偏离场侧左灯条(~2cm)，微收-12ms压回白3正心
-low_speed_delay_time: 0.088 # s，配合稳定EKF w、1.40x前馈与迎面窗口，全速段居中命中白3中心
+high_speed_delay_time: 0.045 # s，启用双轴Preview-MPC+STM32 Hybrid AccFF后伺服滞后大降，由0.088s回收到实链路延迟0.045s
+low_speed_delay_time: 0.045 # s，实机首次测试可按靶面左右偏置在0.035~0.065s微调
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05
@@ -82,7 +82,7 @@ can_interface: "can0"
 
 #####-----gimbal参数（0x5A USB CDC）-----#####
 com_port: "/dev/gimbal"
-bullet_speed_default: 16.0 # m/s，M3508 5000rpm 17mm 实测近距弹速估计
+bullet_speed_default: 20.5 # m/s，M3508 5000rpm 17mm 荧光弹实测弹速（原16.0偏低导致多算~45ms飞行时间）
 yaw_kp: 0
 yaw_kd: 0
 pitch_kp: 0
@@ -90,8 +90,8 @@ pitch_kd: 0
 
 #####-----planner (TinyMPC)-----#####
 # 结合 URDF 转动惯量 (J_yaw=0.0523 kg*m^2 -> 峰值~22.9 rad/s^2) 与 12-29 实机0.6rad阶跃实测 (26.6 rad/s^2)
-fire_thresh: 0.0035
-max_yaw_acc: 25
+fire_thresh: 0.0085
+max_yaw_acc: 30
 Q_yaw: [9e6, 0]
 R_yaw: [1]
 

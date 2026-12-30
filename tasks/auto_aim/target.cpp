@@ -106,15 +106,18 @@ void Target::predict(double dt)
 
   // Piecewise White Noise Model
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
-  double v1, v2;
+  double v1, v_z, v2;
   if (name == ArmorName::outpost) {
-    v1 = 10;   // 前哨站加速度方差
-    v2 = 0.1;  // 前哨站角加速度方差
+    v1 = 0.1;   // 前哨站中心静止，压低水平漂移噪声
+    v_z = 0.05;
+    v2 = 0.1;   // 前哨站角加速度方差
   } else {
-    // 适配 Jetson CPU ~28 FPS (dt≈0.036s)：原 100/400 为百帧级参数，在 28 FPS 下单步 dt^2*v2 放大 ~20x；
-    // 同时保持 v2 > v1 (30 vs 10)，防止 EKF 将单板旋转/测距抖动错归为车体中心高速横移。
-    v1 = 10;  // 线加速度方差 (σ_a ≈ 3.16 m/s^2)
-    v2 = 30;  // 角加速度方差 (σ_α ≈ 5.48 rad/s^2)
+    // 适配 Jetson CPU ~28 FPS (dt≈0.036s)：
+    // 地面机器人不会垂直跃起，独立压低 v_z=0.5 消除全向轮半遮挡引发的周期性 z 跳变；
+    // 保持 v2 > v1 (25 vs 8)，抑制单板像素噪声误归为假横移。
+    v1 = 8.0;   // 水平线加速度方差
+    v_z = 0.5;  // 垂直线加速度方差（地面车稳态防 z 跳变）
+    v2 = 25.0;  // 角加速度方差
   }
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
@@ -122,17 +125,17 @@ void Target::predict(double dt)
   // 预测过程噪声偏差的方差
   // clang-format off
   Eigen::MatrixXd Q{
-    {a * v1, b * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {b * v1, c * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0, a * v1, b * v1,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0, b * v1, c * v1,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0, a * v1, b * v1,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0, b * v1, c * v1,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0, a * v2, b * v2, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0, b * v2, c * v2, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0},
-    {     0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0}
+    {a * v1,  b * v1,       0,       0,       0,       0,      0,      0, 0, 0, 0},
+    {b * v1,  c * v1,       0,       0,       0,       0,      0,      0, 0, 0, 0},
+    {     0,       0,  a * v1,  b * v1,       0,       0,      0,      0, 0, 0, 0},
+    {     0,       0,  b * v1,  c * v1,       0,       0,      0,      0, 0, 0, 0},
+    {     0,       0,       0,       0, a * v_z, b * v_z,      0,      0, 0, 0, 0},
+    {     0,       0,       0,       0, b * v_z, c * v_z,      0,      0, 0, 0, 0},
+    {     0,       0,       0,       0,       0,       0, a * v2, b * v2, 0, 0, 0},
+    {     0,       0,       0,       0,       0,       0, b * v2, c * v2, 0, 0, 0},
+    {     0,       0,       0,       0,       0,       0,      0,      0, 0, 0, 0},
+    {     0,       0,       0,       0,       0,       0,      0,      0, 0, 0, 0},
+    {     0,       0,       0,       0,       0,       0,      0,      0, 0, 0, 0}
   };
   // clang-format on
 
@@ -232,16 +235,23 @@ void Target::update_ypda(const Armor & armor, int id)
   // Eigen::VectorXd R_dig{{4e-3, 4e-3, 1, 9e-2}};
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
-  double dist_var = log(std::abs(delta_angle) + 1) + 1;
-  double angle_var = log(std::abs(armor.ypd_in_world[2]) + 1) / 200 + 9e-2;
+  const double abs_face = std::abs(delta_angle);
+  const double ob_excess = std::max(0.0, abs_face - 22.0 / 57.3);
+  const double ob_sq = ob_excess * ob_excess;
+  // 保留宽视场方位角 (yaw_var) 给 EKF 提供完整弧度约束 w/r；
+  // 仅在大斜角 (>22°) 时对俯仰与深度软降权，吸收全向轮遮挡灯条下沿造成的 z/dist 瞬跳。
+  double yaw_var = 4e-3 * (1.0 + 1.5 * ob_sq);
+  double pitch_var = 4e-3 * (1.0 + 18.0 * ob_sq);
+  double dist_var = (std::log(abs_face + 1.0) + 1.0) * (1.0 + 6.0 * ob_sq);
+  double angle_var = std::log(std::abs(armor.ypd_in_world[2]) + 1.0) / 200.0 + 9e-2;
   // 稳定旋转期间：
   // 1) 若 PnP optimize_yaw 发生平面镜像翻转（观测板面角残差 >30°），将角观测方差降权 25x；
-  // 2) 若出现中度 PnP 近缩（比正面预测距离偏近 >0.35m），对深度与板面角同步降权，
-  //    保留高精度 2D 方位角 (yaw, pitch) 观测不断流，同时防止 EKF 角速度 w 被掰回 0。
+  // 2) 若出现中度 PnP 近缩（按长短轴最大半径 max(r1, r2) 对齐正面预测距离），对深度与板面角同步降权。
   const double pred_angle = tools::limit_rad(ekf_.x[6] + id * 2 * CV_PI / armor_num_);
   const double angle_res = std::abs(tools::limit_rad(armor.ypr_in_world[0] - pred_angle));
+  const double r_max = std::clamp(std::max(ekf_.x[8], ekf_.x[8] + ekf_.x[9]), 0.14, 0.38);
   const double pred_front_d =
-    std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - std::clamp(ekf_.x[8], 0.15, 0.36));
+    std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - r_max);
   if (convergened() && std::abs(ekf_.x[7]) > 0.8) {
     if (angle_res > 30.0 / 57.3) {
       angle_var *= 25.0;
@@ -251,7 +261,7 @@ void Target::update_ypda(const Armor & armor, int id)
       angle_var *= 10.0;
     }
   }
-  Eigen::VectorXd R_dig{{4e-3, 4e-3, dist_var, angle_var}};
+  Eigen::VectorXd R_dig{{yaw_var, pitch_var, dist_var, angle_var}};
 
   //测量过程噪声偏差的方差
   Eigen::MatrixXd R = R_dig.asDiagonal();
@@ -279,14 +289,14 @@ void Target::update_ypda(const Armor & armor, int id)
 
   ekf_.update(z, H, R, h, z_subtract);
 
-  // 物理尺寸限幅：常规/哨兵/英雄车体半径在 0.15~0.36m，长短轴差 |l| 与高低差 |h| 不超过 ±0.10m，
-  // 杜绝单块板 PnP 跳变把 r1 压扁至 0.08m、r2 吹爆至 0.48m 产生悬空“幽灵预测框”。
+  // 物理尺寸限幅：支持矩形非圆与高低错层底盘（如 27sentry_v2: r_FB=0.244/r_LR=0.196, Δz=0.051m），
+  // 半径限幅 0.14~0.38m，长短轴差 |l| 与高低差 |h| 放宽至 ±0.15m，同时杜绝异常 PnP 吹爆几何。
   if (name != ArmorName::outpost && name != ArmorName::base) {
-    ekf_.x[8] = std::clamp(ekf_.x[8], 0.15, 0.36);
-    ekf_.x[9] = std::clamp(ekf_.x[9], -0.10, 0.10);
-    ekf_.x[10] = std::clamp(ekf_.x[10], -0.10, 0.10);
-    if (ekf_.x[8] + ekf_.x[9] < 0.15) ekf_.x[9] = 0.15 - ekf_.x[8];
-    if (ekf_.x[8] + ekf_.x[9] > 0.36) ekf_.x[9] = 0.36 - ekf_.x[8];
+    ekf_.x[8] = std::clamp(ekf_.x[8], 0.14, 0.38);
+    ekf_.x[9] = std::clamp(ekf_.x[9], -0.15, 0.15);
+    ekf_.x[10] = std::clamp(ekf_.x[10], -0.15, 0.15);
+    if (ekf_.x[8] + ekf_.x[9] < 0.14) ekf_.x[9] = 0.14 - ekf_.x[8];
+    if (ekf_.x[8] + ekf_.x[9] > 0.38) ekf_.x[9] = 0.38 - ekf_.x[8];
   }
 }
 

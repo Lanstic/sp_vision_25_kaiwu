@@ -13,3 +13,10 @@ testvideos/
 watchdog.sh
 records_24/
 records_25/
+sim_mujoco/.venv/
+sim_mujoco/__pycache__/
+sim_mujoco/assets/
+sim_mujoco/*.mp4
+sim_mujoco/*.png
+sim_mujoco/*.jpg
+sim_mujoco/*.xml

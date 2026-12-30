@@ -258,9 +258,9 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    // 收紧初始线速度方差 (64->9) 与几何尺寸先验 (r/l/h: 1->0.02/0.0025/0.0025)，
-    // 防止起锁或单板抖动把旋转运动误归为车体中心横移或吹爆长短轴 l 产生悬空幽灵框。
-    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 9, 0.4, 100, 0.02, 0.0025, 0.0025}};
+    // 放宽 l/h 初始先验至 0.012 (σ≈11cm)，让矩形非圆/高低错层底盘在 <1.5s 内快速盲收敛，
+    // 同时保持线速度方差 (9) 与半径先验 (0.02) 收紧，防起锁期把旋转误归为横移。
+    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.012, 0.012}};
     target_ = Target(armor, t, 0.25, 4, P0_dig);
   }
 
@@ -285,8 +285,8 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   int close_rejected_count = 0;
   const auto x_pred = target_.ekf_x();
   const double pred_d = std::hypot(x_pred[0], x_pred[2], x_pred[4]);
-  const double pred_r = std::clamp(x_pred[8], 0.15, 0.36);
-  const double pred_front_d = std::max(0.4, pred_d - pred_r);
+  const double pred_r_max = std::clamp(std::max(x_pred[8], x_pred[8] + x_pred[9]), 0.14, 0.38);
+  const double pred_front_d = std::max(0.4, pred_d - pred_r_max);
   const bool check_depth_outlier = (state_ == "tracking" || state_ == "temp_lost") && pred_d > 0.5;
 
   for (auto & armor : armors) {
