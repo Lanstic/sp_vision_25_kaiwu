@@ -259,8 +259,9 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    // 保持 P0_l=0.0035 (σ≈6cm) 防实弹近缩帧拉爆长短轴，同时保留 P0_h=0.008 (σ≈9cm) 快速收敛高低错层。
-    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.0035, 0.008}};
+    // 保持 P0_l=0.0035 (σ≈6cm) 防实弹近缩帧拉爆长短轴；收紧 P0_h=0.0012 (σ≈3.5cm)
+    // 兼顾真实 5cm 错层车收敛，同时抑制平底旋转靶手转晃动引发 ±2.5cm 假高度差导致擦底脱靶。
+    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.0035, 0.0012}};
     target_ = Target(armor, t, 0.25, 4, P0_dig);
   }
 

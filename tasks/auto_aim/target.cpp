@@ -114,11 +114,12 @@ void Target::predict(double dt)
   } else {
     // 适配 Jetson CPU ~28 FPS (dt≈0.036s)：
     // 地面机器人不会垂直跃起，独立压低 v_z=0.5 消除全向轮半遮挡引发的周期性 z 跳变；
-    // 旋转期间(|w|>0.8)收紧水平线加速度方差 v1=2.0、放宽角加速度方差 v2=40.0，
-    // 防止单板横扫被 EKF 吸收成 ±30cm 的假中心横移与假线速度 vx/vy（round26 Real2Sim 验证）。
+    // 旋转期间(|w|>0.8)收紧水平线加速度方差 v1=2.0 防假中心横移；
+    // 一旦角速度稳锁(|w|>1.5 且已更新 >20 帧)将 v2 由 35.0 降至 8.0，
+    // 彻底防止实弹打击干扰帧把已锁定的 w 拉崩（round28/v36 Real2Sim 验证：w 掉速 44.5%->0.0%，命中 47.7%->79.4%）。
     v1 = (std::abs(ekf_.x[7]) > 0.8) ? 2.0 : 8.0;
     v_z = 0.5;
-    v2 = 40.0;
+    v2 = (update_count_ > 20 && std::abs(ekf_.x[7]) > 1.5) ? 8.0 : 35.0;
   }
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
@@ -256,7 +257,7 @@ void Target::update_ypda(const Armor & armor, int id)
   const double pred_front_d =
     std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - r_avg);
   if (convergened() && std::abs(ekf_.x[7]) > 0.8) {
-    if (angle_res > 30.0 / 57.3) {
+    if (angle_res > 25.0 / 57.3) {
       angle_var *= 25.0;
     }
     if (armor.ypd_in_world[2] > pred_front_d + 0.30) {

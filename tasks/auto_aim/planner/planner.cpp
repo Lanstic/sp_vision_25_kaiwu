@@ -58,8 +58,15 @@ Plan Planner::plan(Target target, double bullet_speed)
     prediction_linear_deadband_, prediction_linear_full_speed_, prediction_angular_deadband_,
     prediction_angular_full_speed_);
 
-  // 整个预测时域锁定当前跟踪的装甲板，避免旋转时在四块板之间来回切换
-  const int id = armor_id(target);
+  // 先按近似飞行时间推算命中时刻，在“真实命中面角”上选板（与 get_trajectory 完全同步），
+  // 杜绝因飞行时间长 (16m/s≈210ms) 导致切板过晚、落点打到离场靶的问题。
+  const auto st_init = target.ekf_x();
+  const double r_est = std::clamp(st_init[8] + 0.5 * st_init[9], 0.14, 0.38);
+  const double d_est = std::max(0.3, std::hypot(st_init[0], st_init[2]) - r_est);
+  const double fly_est = std::clamp(d_est / bullet_speed, 0.02, 0.50);
+  Target hit_sel_target = target;
+  hit_sel_target.predict(fly_est);
+  const int id = armor_id(hit_sel_target);
   double fly_time = 0.0;
   Target predicted = target;
   for (int iter = 0; iter < 3; ++iter) {
@@ -237,9 +244,9 @@ Plan Planner::plan(Target target, double bullet_speed)
     std::abs(tools::limit_rad(predicted_aim_xyza[3] - pred_center_yaw));
   constexpr double MAX_FIRE_ARMOR_ANGLE = 45.0 / 57.3;
 
-  // README Sec 4.4 前瞻开火门控：同时校验当前点 (HALF_HORIZON) 与 +40ms 前瞻点 (HALF_HORIZON + 4)
-  // 处规划轨迹与目标参考的偏差，防止切板前瞻拐弯初期误放余弹。
-  constexpr int SHOOT_LOOKAHEAD = 4;
+  // README Sec 4.4 前瞻开火门控：同时校验当前点 (HALF_HORIZON) 与 +80ms 前瞻点 (HALF_HORIZON + 8)
+  // 处规划轨迹与目标参考的偏差，给供弹管余弹留出 ~80ms 清膛窗口，杜绝切板回扫甩弹。
+  constexpr int SHOOT_LOOKAHEAD = 8;
   const double err_now = std::hypot(
     traj(0, HALF_HORIZON) - yaw_solver_->work->x(0, HALF_HORIZON),
     traj(2, HALF_HORIZON) - pitch_solver_->work->x(0, HALF_HORIZON));
@@ -347,15 +354,18 @@ int Planner::select_horizon_armor_id(const Target & target, int prev_id) const
 
   if (std::abs(w) > 1.0 && armors.size() >= 2) {
     const double dir = (w > 0.0) ? 1.0 : -1.0;
-    const double leave_angle = (std::abs(w) < 3.8 ? 2.0 : 7.0) / 57.3;
+    // 直接按“真实命中时刻 (t_hit)”的板面离场角切板（20°/26°）：
+    // 1) 上位机开火窗在命中角 ~-20° 即停拨（余弹全部落在 -28°~+4° 进场与正心面，0% 离场落点）；
+    // 2) 云台继续稳锁至命中角 +20°/26° 再回扫切入下一块进场板（-70°），给足 ~170ms 余弹清膛裕量且回扫幅值更小。
+    const double leave_angle = (std::abs(w) < 3.8 ? 20.0 : 26.0) / 57.3;
     int cur_id = (prev_id >= 0 && prev_id < static_cast<int>(armors.size())) ? prev_id : best_id;
     const double locked_signed = armor_rel(cur_id) * dir;
-    if (locked_signed > leave_angle || std::abs(locked_signed) > 75.0 / 57.3) {
+    if (locked_signed > leave_angle || std::abs(locked_signed) > 80.0 / 57.3) {
       int next_id = best_id;
       double best_in_score = 1e9;
       for (int i = 0; i < static_cast<int>(armors.size()); ++i) {
         const double s_ang = armor_rel(i) * dir;
-        if (s_ang <= leave_angle && s_ang > -105.0 / 57.3) {
+        if (s_ang <= leave_angle && s_ang > -115.0 / 57.3) {
           const double cost = std::abs(s_ang);
           if (cost < best_in_score) {
             best_in_score = cost;
@@ -403,26 +413,20 @@ Trajectory Planner::get_trajectory(
 {
   Trajectory traj;
 
-  // 在完整预测时域 [-0.5s, +0.5s] 内按步自动切换装甲板，恢复双轴 Preview-MPC 前瞻规划：
-  // 切板前平滑提前减速回扫 (Yaw) 并提前预抬/压枪口适应高低错层装甲板 (Pitch)。
-  Target t_sw = base_target;
-  t_sw.predict(-DT * (HALF_HORIZON + 1));
-  int sid = select_horizon_armor_id(t_sw, -1);
-  Target t_hit = t_sw;
-  t_hit.predict(fly_time);
+  // 在完整预测时域 [-0.5s, +0.5s] 内直接按“真实命中时刻 (t_hit)”步进切板，
+  // 跨距离/跨弹速严格对齐命中面角（不给离场靶落点），同时保留双轴 Preview-MPC 前瞻减速回扫。
+  Target t_hit = base_target;
+  t_hit.predict(-DT * (HALF_HORIZON + 1) + fly_time);
+  int sid = select_horizon_armor_id(t_hit, -1);
   auto yaw_pitch_last = aim(t_hit, sid, bullet_speed);
 
-  t_sw.predict(DT);
-  sid = select_horizon_armor_id(t_sw, sid);
-  t_hit = t_sw;
-  t_hit.predict(fly_time);
+  t_hit.predict(DT);
+  sid = select_horizon_armor_id(t_hit, sid);
   auto yaw_pitch = aim(t_hit, sid, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
-    t_sw.predict(DT);
-    sid = select_horizon_armor_id(t_sw, sid);
-    t_hit = t_sw;
-    t_hit.predict(fly_time);
+    t_hit.predict(DT);
+    sid = select_horizon_armor_id(t_hit, sid);
     auto yaw_pitch_next = aim(t_hit, sid, bullet_speed);
 
     auto yaw_vel = tools::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);

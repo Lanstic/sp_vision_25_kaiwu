@@ -39,13 +39,13 @@ outpost_max_temp_lost_count: 75
 
 #####-----aimer / planner 瞄准偏置参数-----#####
 yaw_offset: 0.75 # degree，换荧光充能模块后 2.62m(-1.7cm) 与 3.55m(-2.0cm) 一致偏左0.35deg -> 1.1->0.75deg
-pitch_offset: 1.60 # degree，round25实测真实弹速20.5m/s下偏下8cm（之前16.0m/s多补了+1.45°），+1.40°抬回白3正心
+pitch_offset: 0.15 # degree，恢复真实弹速 16.0m/s 后的严格等效抬头偏置（3.33m 与原 20.5m/s+1.60° 弹道抬升一致，略压 0.15° 居中）
 camera_muzzle_vertical_offset_m: 0.0 # m，t_camera2gimbal.z(+0.0965m)已在solver中下移至枪口高度，避免重复补偿导致远距偏低
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.022 # s，STM32 AccFF=580+VelFF=550 实测速度滞后仅20ms，round25 0.045s前半段偏左超前~4cm -> 收至0.022s
-low_speed_delay_time: 0.022 # s，配合20.5m/s实测真弹速与正常半径估计压回白3正心
+high_speed_delay_time: 0.028 # s，round31/v39 在 16.0m/s+0.048s 下已有 10/19 发正中3字、6/19 发微偏左缘(+2cm)，微收 -20ms 至 0.028s 居中
+low_speed_delay_time: 0.028 # s，保留 16.0m/s 真实飞行时间与 0.15° 俯仰零偏，仅将微超前(+1.6cm)拉回3字绝对正心
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05
@@ -82,7 +82,7 @@ can_interface: "can0"
 
 #####-----gimbal参数（0x5A USB CDC）-----#####
 com_port: "/dev/gimbal"
-bullet_speed_default: 20.5 # m/s，M3508 5000rpm 17mm 荧光弹实测弹速（原16.0偏低导致多算~45ms飞行时间）
+bullet_speed_default: 16.0 # m/s，M3508 5000rpm(60mm轮) 实测机载光学飞行速度 16.1m/s（含空阻等效 16.0m/s，3.33m 飞行 208ms）
 yaw_kp: 0
 yaw_kd: 0
 pitch_kp: 0

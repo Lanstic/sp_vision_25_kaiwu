@@ -245,7 +245,7 @@ int main(int argc, char * argv[])
     cfg_yaml["camera_muzzle_vertical_offset_m"]
       ? cfg_yaml["camera_muzzle_vertical_offset_m"].as<double>()
       : 0.0;
-  constexpr double TRIGGER_DELAY_S = 0.045; // 拨弹与指令传输延迟估计（约 45 ms）
+  constexpr double TRIGGER_DELAY_S = 0.045; // 开火门限前瞻补偿（round28 实测 0.060s 略偏早，收回到 0.045s 对齐正心）
 
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
@@ -322,7 +322,7 @@ int main(int argc, char * argv[])
       bool has_best_hit = false;
       Eigen::Vector4d best_hit_xyza = Eigen::Vector4d::Zero();
       if (plan.control && target.has_value()) {
-        const double v_bullet = (gs.bullet_speed >= 10.0 && gs.bullet_speed <= 25.0) ? gs.bullet_speed : 20.5;
+        const double v_bullet = (gs.bullet_speed >= 10.0 && gs.bullet_speed <= 25.0) ? gs.bullet_speed : 16.0;
         const auto now_tp = std::chrono::steady_clock::now();
         auto_aim::Target hit_t = *target;
         hit_t.predict(now_tp + std::chrono::microseconds(static_cast<int>(TRIGGER_DELAY_S * 1e6)));
@@ -341,7 +341,7 @@ int main(int argc, char * argv[])
         const double center_yaw_hit = std::atan2(st_hit[2], st_hit[0]);
         for (const auto & xyza : hit_t.armor_xyza_list()) {
           const double face_err = std::abs(tools::limit_rad(xyza[3] - center_yaw_hit));
-          if (face_err > 48.0 / 57.3) continue;  // 消除 90 deg 间隔四板之间的盲区，仅拒绝明显侧身板
+          if (face_err > 68.0 / 57.3) continue;  // 覆盖进场早切板阶段（imp≈-55°），确保纯进场早开火不漏判
           const double d = std::hypot(xyza[0], xyza[1]);
           const auto traj = tools::Trajectory(v_bullet, d, xyza[2] + cam_muzzle_z);
           if (traj.unsolvable) continue;
@@ -367,7 +367,7 @@ int main(int argc, char * argv[])
         bool has_vis_hit = false;
         for (const auto & xyza : vis_t.armor_xyza_list()) {
           const double face_err = std::abs(tools::limit_rad(xyza[3] - center_yaw_vis));
-          if (face_err > 48.0 / 57.3) continue;
+          if (face_err > 68.0 / 57.3) continue;
           const double req_yaw = tools::limit_rad(std::atan2(xyza[1], xyza[0]) + yaw_offset_rad);
           const double ye = std::abs(tools::limit_rad(req_yaw - gs.yaw));
           if (ye < vis_best_ye) {
@@ -399,17 +399,20 @@ int main(int argc, char * argv[])
           if (std::abs(w_now) > 1.2) {
             const double dir = (w_now > 0.0) ? 1.0 : -1.0;
             const double plan_center_yaw = std::atan2(st_hit[2], st_hit[0]);
-            const double leave_deg = (std::abs(w_now) < 3.8) ? 2.0 : 7.0;
-            // Real2Sim 真像素验证：内凹装甲板两侧全向轮探出 +5cm，将命中角收紧至 (-24°~+20°)
-            // 既避开迎面侧早切空档与全向轮挡弹，又彻底杜绝打向即将背转的离场板。
+            // 纯进场+正心开火窗（不给离场靶落点，配合 planner 按真实命中角 +20°/26° 早切板）：
+            // 1) 首弹延迟 160ms：命中角过 -54° 稳锁即开火，使首弹精准落在 -28°~-15° 纯进场迎面板；
+            // 2) 清膛尾弹 165ms：命中角到 ~-20° 即提前停拨，使末弹刚好落在 -5°~+6° 正心区，0% 离场落点、0% 回扫甩弹。
+            const double leave_imp_deg = (std::abs(w_now) < 3.8) ? 20.0 : 26.0;
+            const double chute_first_deg = std::abs(w_now) * 0.160 * 57.3;
+            const double chute_tail_deg = std::clamp(std::abs(w_now) * 0.165 * 57.3, 14.0, 38.0);
+            const double imp_min_deg = std::clamp(-28.0 - chute_first_deg, -58.0, -28.0);
+            const double imp_max_deg = std::min(
+              std::clamp(6.0 - chute_tail_deg, -20.0, 4.0),
+              leave_imp_deg - chute_tail_deg);
             const double impact_signed =
               tools::limit_rad(planner.debug_xyza[3] - plan_center_yaw) * dir;
-            const double switch_angle =
-              tools::limit_rad(planner.debug_xyza[3] - w_now * fly_s - plan_center_yaw) * dir;
-            pre_switch_ok = (switch_angle > -58.0 / 57.3) &&
-                            (switch_angle < (leave_deg - 2.5) / 57.3) &&
-                            (impact_signed > -24.0 / 57.3) &&
-                            (impact_signed < 20.0 / 57.3);
+            pre_switch_ok = (impact_signed > imp_min_deg / 57.3) &&
+                            (impact_signed < imp_max_deg / 57.3);
           }
           const bool slew_settled =
             (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 24.0 / 57.3) &&
@@ -471,8 +474,21 @@ int main(int argc, char * argv[])
             }
           }
         } else {
+          // 持续自动开火模式（--allow-fire 且未指定 --burst-ms）：
+          // 已通过启动9路电调自检与100Hz看门狗；自动起转摩擦轮，等待 STM32 反馈 fric_ready=1 后才放行拨弹
+          const bool fric_ready_now = (gs.shoot_flags & 0x01U) != 0U;
           send_fric = true;
-          send_fire = plan.control && plan.fire && aim_on_ok;
+          if (!logged_spinup && send_control) {
+            logged_spinup = true;
+            tools::logger()->info("[AUTO_FIRE] Friction wheels ON, waiting for STM32 fric_ready...");
+          }
+          if (fric_ready_now && !logged_firing) {
+            logged_firing = true;
+            tools::logger()->info(
+              "[AUTO_FIRE] Friction wheels READY (L={} R={} rpm). Auto-fire ARMED!",
+              gs.fric1_rpm, gs.fric2_rpm);
+          }
+          send_fire = plan.control && fric_ready_now && aim_on_ok;
         }
       }
 
@@ -531,7 +547,7 @@ int main(int argc, char * argv[])
       data["pitch_err"] = r4(pitch_err_rad);
 
       data["control"] = plan.control ? 1 : 0;
-      data["fire"] = (burst_ms > 0 ? send_fire : plan.fire) ? 1 : 0;
+      data["fire"] = (allow_fire ? send_fire : (plan.control && aim_on_ok)) ? 1 : 0;
       data["fired"] = fired ? 1 : 0;
       data["send_fric"] = send_fric ? 1 : 0;
       data["send_fire"] = send_fire ? 1 : 0;
