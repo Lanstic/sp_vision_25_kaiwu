@@ -16,6 +16,7 @@ records_25/
 sim_mujoco/.venv/
 sim_mujoco/__pycache__/
 sim_mujoco/assets/
+sim_mujoco/real_logs/
 sim_mujoco/*.mp4
 sim_mujoco/*.png
 sim_mujoco/*.jpg

@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
+#include <sstream>
 #include <thread>
 
 #include "io/camera.hpp"
@@ -30,13 +33,123 @@ const std::string keys =
   "{help h usage ? |                          | 输出命令行参数说明}"
   "{headless       |                          | 无界面模式（不调用cv::imshow，适合Jetson远程运行）}"
   "{no-control     |                          | 仅识别预测与PlotJuggler遥测，不下发云台控制指令}"
-  "{allow-fire     |                          | 允许向电控下发开火位（默认强制禁止，安全互锁）}"
+  "{allow-fire     |                          | 允许向电控下发开火位（默认强制禁止，开火前强制电调全在线自检）}"
+  "{check-esc-only |                          | 仅连接下位机检查9路电调在线与发射故障状态后退出(0=通过,2=异常)}"
+  "{log-jsonl      |                          | 100Hz Real2Sim全量遥测JSONL保存路径}"
   "{plot-host      | 127.0.0.1                | PlotJuggler UDP目标IP（默认本机供ROS2桥转发）}"
   "{plot-port      | 9870                     | PlotJuggler UDP目标端口}"
   "{init-pitch     | 999                      | 若非999，启动无目标时先保持该pitch指令(rad)以便抬头寻靶}"
   "{save-snap      |                          | 每1秒保存一张带重投影调试框的图片路径}"
-  "{burst-ms       | 0                        | 受控短点射校准时长(ms)，>0且allow-fire=true时：锁定1s->摩擦轮预转1.5s->点射burst-ms->停火}"
+  "{burst-ms       | 0                        | 受控短点射校准时长(ms)，>0且allow-fire=true时：锁定1s->摩擦轮预转->点射burst-ms->停火}"
   "{@config-path   | configs/sentry_main.yaml | 位置参数，yaml配置文件路径 }";
+
+namespace
+{
+struct ObsSnapshot
+{
+  uint64_t frame_id = 0;
+  std::chrono::steady_clock::time_point stamp{};
+  bool valid = false;
+  int n_solved = 0;
+  int tracker_state_id = 0;
+  double x = 0.0, y = 0.0, z = 0.0, d = 0.0;
+  double yaw = 0.0, yaw_raw = 0.0, conf = 0.0;
+  int name = -1;
+  double cx = 0.0, cy = 0.0, px_w = 0.0, px_h = 0.0;
+  bool valid2 = false;
+  double x2 = 0.0, y2 = 0.0, z2 = 0.0, yaw2 = 0.0;
+};
+
+int encode_tracker_state(const std::string & s)
+{
+  if (s == "detecting") return 1;
+  if (s == "tracking") return 2;
+  if (s == "temp_lost") return 3;
+  if (s == "switching") return 4;
+  return 0;
+}
+
+double r4(double v)
+{
+  return std::isfinite(v) ? (std::round(v * 10000.0) * 1e-4) : 0.0;
+}
+
+std::string format_missing_fire_escs(uint16_t mask)
+{
+  std::ostringstream oss;
+  bool first = true;
+  auto add = [&](uint16_t bit, const char * name) {
+    if ((mask & bit) == 0U) {
+      if (!first) oss << ",";
+      oss << name;
+      first = false;
+    }
+  };
+  add(io::ESC_BIT_YAW, "YAW");
+  add(io::ESC_BIT_PITCH, "PITCH");
+  add(io::ESC_BIT_TRIG, "TRIG");
+  add(io::ESC_BIT_FRIC_L, "FRIC_L");
+  add(io::ESC_BIT_FRIC_R, "FRIC_R");
+  return first ? "NONE" : oss.str();
+}
+
+bool is_fire_esc_healthy(const io::GimbalState & gs)
+{
+  const bool fresh = gs.shoot_telem_valid && (gs.shoot_telem_age_ms <= 300);
+  const bool mask_ok =
+    ((gs.esc_online_mask & io::ESC_MASK_FIRE_CRITICAL) == io::ESC_MASK_FIRE_CRITICAL);
+  const bool no_fric_fault = ((gs.shoot_flags & 0x02U) == 0U);
+  const bool no_jam_lock = ((gs.shoot_flags & 0x04U) == 0U);
+  return fresh && mask_ok && no_fric_fault && no_jam_lock;
+}
+
+bool run_esc_precheck(io::Gimbal & gimbal, double timeout_s)
+{
+  const auto start = std::chrono::steady_clock::now();
+  io::GimbalState gs{};
+  while (tools::delta_time(std::chrono::steady_clock::now(), start) < timeout_s) {
+    gs = gimbal.state();
+    if (gs.shoot_telem_valid && gs.shoot_telem_rx_count >= 3U) {
+      break;
+    }
+    std::this_thread::sleep_for(20ms);
+  }
+  gs = gimbal.state();
+  const auto b = [&](uint16_t bit) { return (gs.esc_online_mask & bit) ? "OK" : "OFF"; };
+
+  if (!gs.shoot_telem_valid) {
+    tools::logger()->error(
+      "[ESC_CHECK] TIMEOUT ({:.1f}s) waiting for STM32 0x0D telemetry! imu_rx={} info_rx={} info_state=0x{:02X}",
+      timeout_s, gs.imu_rx_count, gs.robot_info_rx_count, gs.robot_info_state);
+    return false;
+  }
+
+  const bool ok = is_fire_esc_healthy(gs);
+  const bool fric_ready = (gs.shoot_flags & 0x01U) != 0U;
+  const bool fric_fault = (gs.shoot_flags & 0x02U) != 0U;
+  const bool jam_lock = (gs.shoot_flags & 0x04U) != 0U;
+  const bool rc_ok = (gs.shoot_flags & 0x08U) != 0U;
+  const std::string line = fmt::format(
+    "[ESC_CHECK] {} | YAW={}({}C) PITCH={}({}C) TRIG={} FRIC_L={}({}C,{}rpm) FRIC_R={}({}C,{}rpm) | "
+    "CH1={} CH2={} CH3={} CH4={} | mask=0x{:03X} fric_ready={} fault={} jam={} rc={} rx={} age={}ms missing=[{}]",
+    ok ? "PASS" : "FAIL",
+    b(io::ESC_BIT_YAW), gs.yaw_temp,
+    b(io::ESC_BIT_PITCH), gs.pitch_temp,
+    b(io::ESC_BIT_TRIG),
+    b(io::ESC_BIT_FRIC_L), gs.fric1_temp, gs.fric1_rpm,
+    b(io::ESC_BIT_FRIC_R), gs.fric2_temp, gs.fric2_rpm,
+    b(io::ESC_BIT_CH1), b(io::ESC_BIT_CH2), b(io::ESC_BIT_CH3), b(io::ESC_BIT_CH4),
+    gs.esc_online_mask, fric_ready ? 1 : 0, fric_fault ? 1 : 0, jam_lock ? 1 : 0, rc_ok ? 1 : 0,
+    gs.shoot_telem_rx_count, gs.shoot_telem_age_ms,
+    format_missing_fire_escs(gs.esc_online_mask));
+  if (ok) {
+    tools::logger()->info("{}", line);
+  } else {
+    tools::logger()->error("{}", line);
+  }
+  return ok;
+}
+}  // namespace
 
 int main(int argc, char * argv[])
 {
@@ -45,18 +158,20 @@ int main(int argc, char * argv[])
   bool headless = no_display;
   bool no_control = false;
   bool allow_fire = false;
+  bool check_esc_only = false;
   std::string plot_host = "127.0.0.1";
   uint16_t plot_port = 9870;
   double init_pitch = 999.0;
   std::string save_snap;
   std::string save_video;
+  std::string log_jsonl;
   int burst_ms = 0;
   double spinup_s = 5.0;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "-h" || arg == "--help") {
-      std::cout << "Usage: auto_aim_debug_mpc [config.yaml] [--headless] [--no-control] [--allow-fire] [--spinup-s=5.0] [--burst-ms=700] [--init-pitch=-0.28] [--save-snap=/tmp/snap.jpg]\n";
+      std::cout << "Usage: auto_aim_debug_mpc [config.yaml] [--headless] [--no-control] [--allow-fire] [--check-esc-only] [--log-jsonl=/tmp/r2s.jsonl] [--spinup-s=5.0] [--burst-ms=700] [--init-pitch=-0.28] [--save-snap=/tmp/snap.jpg] [--save-video=/tmp/out.avi]\n";
       return 0;
     } else if (arg == "--headless" || arg == "--headless=true") {
       headless = true;
@@ -64,6 +179,10 @@ int main(int argc, char * argv[])
       no_control = true;
     } else if (arg == "--allow-fire" || arg == "--allow-fire=true") {
       allow_fire = true;
+    } else if (arg == "--check-esc-only" || arg == "--check-esc-only=true") {
+      check_esc_only = true;
+    } else if (arg.rfind("--log-jsonl=", 0) == 0) {
+      log_jsonl = arg.substr(12);
     } else if (arg.rfind("--plot-host=", 0) == 0) {
       plot_host = arg.substr(12);
     } else if (arg.rfind("--plot-port=", 0) == 0) {
@@ -84,13 +203,32 @@ int main(int argc, char * argv[])
   }
 
   tools::logger()->info(
-    "[auto_aim_debug_mpc] config={} headless={} no_control={} allow_fire={} spinup_s={:.1f} burst_ms={} init_pitch={:.2f} plot={}:{}",
-    config_path, headless, no_control, allow_fire, spinup_s, burst_ms, init_pitch, plot_host, plot_port);
+    "[auto_aim_debug_mpc] config={} headless={} no_control={} allow_fire={} check_esc_only={} log_jsonl={} spinup_s={:.1f} burst_ms={} init_pitch={:.2f} plot={}:{}",
+    config_path, headless, no_control, allow_fire, check_esc_only, log_jsonl, spinup_s, burst_ms,
+    init_pitch, plot_host, plot_port);
 
   tools::Exiter exiter;
   tools::Plotter plotter(plot_host, plot_port);
 
   io::Gimbal gimbal(config_path);
+
+  // 每次开火前必须强制执行电调在线自检（YAW/PITCH/TRIG/FRIC_L/FRIC_R 全部在线且无故障）
+  if (check_esc_only) {
+    const bool esc_ok = run_esc_precheck(gimbal, 2.5);
+    return esc_ok ? 0 : 2;
+  }
+  if (allow_fire && !no_control) {
+    const bool esc_ok = run_esc_precheck(gimbal, 2.5);
+    if (!esc_ok) {
+      tools::logger()->error(
+        "[ESC_CHECK] Pre-fire ESC check FAILED! Refusing to spin friction wheels or fire. Exiting with code 2.");
+      gimbal.send(false, false, 0, 0, 0, 0, 0, 0, false);
+      return 2;
+    }
+  } else {
+    (void)run_esc_precheck(gimbal, 1.0);
+  }
+
   io::Camera camera(config_path);
 
   auto_aim::YOLO yolo(config_path, !headless);
@@ -121,13 +259,28 @@ int main(int argc, char * argv[])
   std::atomic<bool> latest_send_fire{false};
   std::atomic<double> latest_dyn_err_deg{0.0};
   std::atomic<double> latest_w{0.0};
+  std::atomic<uint64_t> latest_frame_id{0};
+  std::mutex obs_mutex;
+  ObsSnapshot latest_obs{};
   std::mutex hit_vis_mutex;
   bool latest_has_hit_xyza = false;
   Eigen::Vector4d latest_hit_xyza = Eigen::Vector4d::Zero();
 
+  std::ofstream jsonl_out;
+  if (!log_jsonl.empty()) {
+    jsonl_out.open(log_jsonl, std::ios::out | std::ios::trunc);
+    if (jsonl_out.is_open()) {
+      tools::logger()->info("[Real2Sim] Logging 100Hz full telemetry to {}", log_jsonl);
+    } else {
+      tools::logger()->warn("[Real2Sim] Failed to open jsonl output: {}", log_jsonl);
+    }
+  }
+
   std::atomic<bool> quit = false;
   auto plan_thread = std::thread([&]() {
     auto t0 = std::chrono::steady_clock::now();
+    auto last_esc_warn_t = t0 - 10s;
+    uint64_t log_line_count = 0;
     uint16_t last_bullet_count = 0;
     bool has_init_yaw = false;
     float hold_yaw = 0.0f;
@@ -276,9 +429,21 @@ int main(int argc, char * argv[])
         latest_hit_xyza = best_hit_xyza;
       }
       const double cur_yaw_err = hit_yaw_err;
+      const bool esc_fire_ok = is_fire_esc_healthy(gs);
 
       if (!no_control && allow_fire) {
-        if (burst_ms > 0) {
+        if (!esc_fire_ok) {
+          send_fric = false;
+          send_fire = false;
+          const auto now_warn = std::chrono::steady_clock::now();
+          if (tools::delta_time(now_warn, last_esc_warn_t) >= 0.5) {
+            last_esc_warn_t = now_warn;
+            tools::logger()->error(
+              "[ESC_WATCHDOG] Critical ESC offline/fault during run! Fire & fric CUT! mask=0x{:03X} flags=0x{:02X} age={}ms missing=[{}]",
+              gs.esc_online_mask, gs.shoot_flags, gs.shoot_telem_age_ms,
+              format_missing_fire_escs(gs.esc_online_mask));
+          }
+        } else if (burst_ms > 0) {
           if (!burst_done) {
             if (!lock_timer_started && plan.control) {
               lock_timer_started = true;
@@ -328,50 +493,172 @@ int main(int argc, char * argv[])
       auto fired = gs.bullet_count > last_bullet_count;
       last_bullet_count = gs.bullet_count;
 
+      const auto now_log = std::chrono::steady_clock::now();
+      const double t_rel = tools::delta_time(now_log, t0);
+      const double yaw_err_rad = plan.control ? tools::limit_rad(plan.target_yaw - gs.yaw) : 0.0;
+      const double pitch_err_rad = plan.control ? (plan.target_pitch - gs.pitch) : 0.0;
+      const bool fric_ready_flag = (gs.shoot_flags & 0x01U) != 0U;
+
+      ObsSnapshot obs{};
+      {
+        std::lock_guard<std::mutex> lk(obs_mutex);
+        obs = latest_obs;
+      }
+      const double obs_age_ms =
+        obs.valid ? (tools::delta_time(now_log, obs.stamp) * 1000.0) : 9999.0;
+
+      // 紧凑 UDP JSON（<1100 字节，避免以太网 1500 MTU 分片），保持 PlotJuggler 全兼容
       nlohmann::json data;
-      data["t"] = tools::delta_time(std::chrono::steady_clock::now(), t0);
+      data["t"] = r4(t_rel);
 
-      data["gimbal_yaw"] = gs.yaw;
-      data["gimbal_yaw_vel"] = gs.yaw_vel;
-      data["gimbal_pitch"] = gs.pitch;
-      data["gimbal_pitch_vel"] = gs.pitch_vel;
+      data["gimbal_yaw"] = r4(gs.yaw);
+      data["gimbal_yaw_vel"] = r4(gs.yaw_vel);
+      data["gimbal_pitch"] = r4(gs.pitch);
+      data["gimbal_pitch_vel"] = r4(gs.pitch_vel);
 
-      data["target_yaw"] = plan.control ? plan.target_yaw : gs.yaw;
-      data["target_pitch"] = plan.control ? plan.target_pitch : gs.pitch;
+      data["target_yaw"] = r4(plan.control ? plan.target_yaw : gs.yaw);
+      data["target_pitch"] = r4(plan.control ? plan.target_pitch : gs.pitch);
 
-      data["plan_yaw"] = plan.control ? plan.yaw : gs.yaw;
-      data["plan_yaw_vel"] = plan.control ? plan.yaw_vel : 0.0f;
-      data["plan_yaw_acc"] = plan.control ? plan.yaw_acc : 0.0f;
+      data["plan_yaw"] = r4(plan.control ? plan.yaw : gs.yaw);
+      data["plan_yaw_vel"] = r4(plan.control ? plan.yaw_vel : 0.0);
+      data["plan_yaw_acc"] = r4(plan.control ? plan.yaw_acc : 0.0);
 
-      data["plan_pitch"] = plan.control ? plan.pitch : gs.pitch;
-      data["plan_pitch_vel"] = plan.control ? plan.pitch_vel : 0.0f;
-      data["plan_pitch_acc"] = plan.control ? plan.pitch_acc : 0.0f;
+      data["plan_pitch"] = r4(plan.control ? plan.pitch : gs.pitch);
+      data["plan_pitch_vel"] = r4(plan.control ? plan.pitch_vel : 0.0);
+      data["plan_pitch_acc"] = r4(plan.control ? plan.pitch_acc : 0.0);
 
-      data["yaw_err"] = plan.control ? tools::limit_rad(plan.target_yaw - gs.yaw) : 0.0;
-      data["pitch_err"] = plan.control ? (plan.target_pitch - gs.pitch) : 0.0;
+      data["yaw_err"] = r4(yaw_err_rad);
+      data["pitch_err"] = r4(pitch_err_rad);
 
       data["control"] = plan.control ? 1 : 0;
       data["fire"] = (burst_ms > 0 ? send_fire : plan.fire) ? 1 : 0;
       data["fired"] = fired ? 1 : 0;
+      data["send_fric"] = send_fric ? 1 : 0;
+      data["send_fire"] = send_fire ? 1 : 0;
 
       if (target.has_value()) {
-        data["target_z"] = target->ekf_x()[4];
-        data["target_vz"] = target->ekf_x()[5];
-        data["w"] = target->ekf_x()[7];
+        const auto x_ekf = target->ekf_x();
+        data["target_z"] = r4(x_ekf[4]);
+        data["target_vz"] = r4(x_ekf[5]);
+        data["w"] = r4(x_ekf[7]);
+        data["ekf_r"] = r4(x_ekf[8]);
+        data["ekf_l"] = r4(x_ekf[9]);
+        data["ekf_h"] = r4(x_ekf[10]);
       } else {
         data["target_z"] = 0.0;
         data["target_vz"] = 0.0;
         data["w"] = 0.0;
+        data["ekf_r"] = 0.0;
+        data["ekf_l"] = 0.0;
+        data["ekf_h"] = 0.0;
       }
 
-      data["fps"] = latest_fps.load();
-      data["detect_ms"] = latest_detect_ms.load();
+      data["fps"] = r4(latest_fps.load());
+      data["detect_ms"] = r4(latest_detect_ms.load());
       data["armor_count"] = latest_armor_count.load();
       data["blind_locked"] = latest_blind_locked.load() ? 1 : 0;
+      data["esc_mask"] = gs.esc_online_mask;
+      data["esc_ok"] = esc_fire_ok ? 1 : 0;
+      data["fric_ready"] = fric_ready_flag ? 1 : 0;
+      data["fric1_rpm"] = gs.fric1_rpm;
+      data["fric2_rpm"] = gs.fric2_rpm;
+      data["trig_rpm"] = gs.trig_rpm;
+      data["yaw_cur"] = gs.yaw_current;
+      data["pitch_cur"] = gs.pitch_current;
 
       plotter.plot(data);
 
+      // 完整 Real2Sim 100Hz JSONL 落盘（零丢包：11维EKF + 原始PnP双板观测 + 关节角 + 电机电流/转速/温度 + 指令）
+      if (jsonl_out.is_open()) {
+        nlohmann::json r2s = data;
+        r2s["frame_id"] = latest_frame_id.load();
+        r2s["tracker_state"] = obs.tracker_state_id;
+        r2s["aim_on_ok"] = aim_on_ok ? 1 : 0;
+        r2s["cmd_yaw"] = r4(cmd_yaw);
+        r2s["cmd_pitch"] = r4(cmd_pitch);
+        r2s["hit_yaw_err"] = r4(hit_yaw_err < 90.0 ? hit_yaw_err : 0.0);
+        r2s["hit_pitch_err"] = r4(hit_pitch_err < 90.0 ? hit_pitch_err : 0.0);
+        r2s["hit_face_err"] = r4(hit_face_err < 90.0 ? hit_face_err : 0.0);
+
+        r2s["joint_yaw"] = r4(gs.joint_yaw);
+        r2s["joint_pitch"] = r4(gs.joint_pitch);
+        r2s["joint_yaw_set"] = r4(gs.joint_yaw_set);
+        r2s["joint_pitch_set"] = r4(gs.joint_pitch_set);
+        r2s["fric1_cur"] = gs.fric1_current;
+        r2s["fric2_cur"] = gs.fric2_current;
+        r2s["trig_cur"] = gs.trig_current;
+        r2s["fric1_temp"] = gs.fric1_temp;
+        r2s["fric2_temp"] = gs.fric2_temp;
+        r2s["yaw_temp"] = gs.yaw_temp;
+        r2s["pitch_temp"] = gs.pitch_temp;
+        r2s["shoot_mode"] = gs.shoot_mode;
+        r2s["shoot_flags"] = gs.shoot_flags;
+
+        r2s["aim_x"] = r4(planner.debug_xyza[0]);
+        r2s["aim_y"] = r4(planner.debug_xyza[1]);
+        r2s["aim_z"] = r4(planner.debug_xyza[2]);
+        r2s["aim_a"] = r4(planner.debug_xyza[3]);
+
+        if (target.has_value()) {
+          const auto x_ekf = target->ekf_x();
+          r2s["ekf_valid"] = 1;
+          r2s["ekf_x"] = r4(x_ekf[0]);
+          r2s["ekf_vx"] = r4(x_ekf[1]);
+          r2s["ekf_y"] = r4(x_ekf[2]);
+          r2s["ekf_vy"] = r4(x_ekf[3]);
+          r2s["ekf_z"] = r4(x_ekf[4]);
+          r2s["ekf_vz"] = r4(x_ekf[5]);
+          r2s["ekf_a"] = r4(x_ekf[6]);
+          r2s["ekf_w"] = r4(x_ekf[7]);
+          r2s["target_id"] = target->last_id;
+          r2s["target_jumped"] = target->jumped ? 1 : 0;
+        } else {
+          r2s["ekf_valid"] = 0;
+          r2s["ekf_x"] = 0.0;
+          r2s["ekf_vx"] = 0.0;
+          r2s["ekf_y"] = 0.0;
+          r2s["ekf_vy"] = 0.0;
+          r2s["ekf_z"] = 0.0;
+          r2s["ekf_vz"] = 0.0;
+          r2s["ekf_a"] = 0.0;
+          r2s["ekf_w"] = 0.0;
+          r2s["target_id"] = -1;
+          r2s["target_jumped"] = 0;
+        }
+
+        r2s["obs_frame_id"] = obs.frame_id;
+        r2s["obs_valid"] = obs.valid ? 1 : 0;
+        r2s["obs_age_ms"] = r4(obs_age_ms);
+        r2s["obs_n_solved"] = obs.n_solved;
+        r2s["obs_x"] = r4(obs.x);
+        r2s["obs_y"] = r4(obs.y);
+        r2s["obs_z"] = r4(obs.z);
+        r2s["obs_d"] = r4(obs.d);
+        r2s["obs_yaw"] = r4(obs.yaw);
+        r2s["obs_yaw_raw"] = r4(obs.yaw_raw);
+        r2s["obs_conf"] = r4(obs.conf);
+        r2s["obs_name"] = obs.name;
+        r2s["obs_cx"] = r4(obs.cx);
+        r2s["obs_cy"] = r4(obs.cy);
+        r2s["obs_px_w"] = r4(obs.px_w);
+        r2s["obs_px_h"] = r4(obs.px_h);
+        r2s["obs2_valid"] = obs.valid2 ? 1 : 0;
+        r2s["obs2_x"] = r4(obs.x2);
+        r2s["obs2_y"] = r4(obs.y2);
+        r2s["obs2_z"] = r4(obs.z2);
+        r2s["obs2_yaw"] = r4(obs.yaw2);
+
+        jsonl_out << r2s.dump() << '\n';
+        log_line_count++;
+        if ((log_line_count % 50U) == 0U) jsonl_out.flush();
+      }
+
       std::this_thread::sleep_for(10ms);
+    }
+    if (jsonl_out.is_open()) {
+      jsonl_out.flush();
+      jsonl_out.close();
+      tools::logger()->info("[Real2Sim] Closed JSONL log ({} rows): {}", log_line_count, log_jsonl);
     }
   });
 
@@ -420,6 +707,44 @@ int main(int argc, char * argv[])
     solver.set_R_gimbal2world(q);
     auto armors = yolo.detect(img);
     auto targets = tracker.track(armors, t);
+    const uint64_t cur_frame_id = latest_frame_id.fetch_add(1) + 1;
+
+    // 抓取本帧原始 PnP 观测（单/双板）供 Real2Sim 100Hz JSONL 完整记录
+    {
+      ObsSnapshot snap{};
+      snap.frame_id = cur_frame_id;
+      snap.stamp = t;
+      snap.tracker_state_id = encode_tracker_state(tracker.state());
+      for (const auto & a : armors) {
+        const double d_a = a.xyz_in_world.norm();
+        if (!(d_a > 0.05 && std::isfinite(d_a))) continue;
+        snap.n_solved++;
+        if (!snap.valid) {
+          snap.valid = true;
+          snap.x = a.xyz_in_world.x();
+          snap.y = a.xyz_in_world.y();
+          snap.z = a.xyz_in_world.z();
+          snap.d = d_a;
+          snap.yaw = a.ypr_in_world[0];
+          snap.yaw_raw = a.yaw_raw;
+          snap.conf = a.confidence;
+          snap.name = static_cast<int>(a.name);
+          snap.cx = a.center.x;
+          snap.cy = a.center.y;
+          snap.px_w = a.box.width;
+          snap.px_h = a.box.height;
+        } else if (!snap.valid2) {
+          snap.valid2 = true;
+          snap.x2 = a.xyz_in_world.x();
+          snap.y2 = a.xyz_in_world.y();
+          snap.z2 = a.xyz_in_world.z();
+          snap.yaw2 = a.ypr_in_world[0];
+        }
+      }
+      std::lock_guard<std::mutex> lk(obs_mutex);
+      latest_obs = snap;
+    }
+
     if (!targets.empty())
       target_queue.push(targets.front());
     else
@@ -484,9 +809,10 @@ int main(int argc, char * argv[])
         }
       }
       auto gs_vis = gimbal.state();
-      tools::draw_text(vis, fmt::format("IMU y={:.3f} p={:.3f}({:.1f}deg) armors={} fps={:.1f}",
-                       gs_vis.yaw, gs_vis.pitch, gs_vis.pitch * 57.3, armors.size(), latest_fps.load()),
-                       {10, 25}, {255, 255, 0}, 0.55, 1);
+      const bool esc_ok_vis = is_fire_esc_healthy(gs_vis);
+      tools::draw_text(vis, fmt::format("F#{} IMU y={:.3f} p={:.3f}({:.1f}deg) armors={} fps={:.1f}",
+                       cur_frame_id, gs_vis.yaw, gs_vis.pitch, gs_vis.pitch * 57.3, armors.size(), latest_fps.load()),
+                       {10, 25}, {255, 255, 0}, 0.52, 1);
       const bool is_fire = latest_send_fire.load();
       const bool is_fric = latest_send_fric.load();
       tools::draw_text(
@@ -494,7 +820,13 @@ int main(int argc, char * argv[])
         fmt::format("w={:+.2f} rad/s | hit_err={:.2f}deg | FRIC:{} | {}",
                     latest_w.load(), latest_dyn_err_deg.load(),
                     is_fric ? "ON" : "OFF", is_fire ? "FIRING" : "HOLD"),
-        {10, 50}, is_fire ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0), 0.6, 2);
+        {10, 50}, is_fire ? cv::Scalar(0, 0, 255) : cv::Scalar(0, 255, 0), 0.58, 2);
+      tools::draw_text(
+        vis,
+        fmt::format("ESC:{} (0x{:03X}) | FRIC L/R:{}/{} rpm | TRIG:{} rpm",
+                    esc_ok_vis ? "OK" : "FAIL", gs_vis.esc_online_mask,
+                    gs_vis.fric1_rpm, gs_vis.fric2_rpm, gs_vis.trig_rpm),
+        {10, 74}, esc_ok_vis ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255), 0.50, 1);
       if (do_video) {
         video_queue.push(vis.clone());
       }

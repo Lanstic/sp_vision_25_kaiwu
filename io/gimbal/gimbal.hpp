@@ -62,7 +62,49 @@ struct GimbalState
   float pitch_vel;
   float bullet_speed;
   uint16_t bullet_count;
+
+  // 0x5A 扩展遥测：电调在线状态 + 关节角 + 发射/云台电机反馈（供开火前电调自检与 Real2Sim 标定）
+  bool robot_info_valid = false;
+  bool shoot_telem_valid = false;
+  uint8_t robot_info_state = 0U;
+  uint16_t esc_online_mask = 0U;  // b0..3=CH1..4, b4=YAW, b5=PITCH, b6=TRIG, b7=FRIC_L, b8=FRIC_R
+  uint8_t shoot_mode = 0U;
+  uint8_t shoot_flags = 0U;       // b0=fric_ready, b1=fric_fault, b2=trig_jam_locked, b3=rc_ok, b4=ref_ok
+  float joint_yaw = 0.0f;
+  float joint_pitch = 0.0f;
+  float joint_yaw_set = 0.0f;
+  float joint_pitch_set = 0.0f;
+  int16_t fric1_rpm = 0;
+  int16_t fric2_rpm = 0;
+  int16_t trig_rpm = 0;
+  int16_t yaw_current = 0;
+  int16_t pitch_current = 0;
+  int16_t fric1_current = 0;
+  int16_t fric2_current = 0;
+  int16_t trig_current = 0;
+  uint8_t fric1_temp = 0U;
+  uint8_t fric2_temp = 0U;
+  uint8_t yaw_temp = 0U;
+  uint8_t pitch_temp = 0U;
+  uint32_t imu_rx_count = 0U;
+  uint32_t robot_info_rx_count = 0U;
+  uint32_t shoot_telem_rx_count = 0U;
+  int64_t shoot_telem_age_ms = 999999;
 };
+
+static constexpr uint16_t ESC_BIT_CH1 = (1U << 0);
+static constexpr uint16_t ESC_BIT_CH2 = (1U << 1);
+static constexpr uint16_t ESC_BIT_CH3 = (1U << 2);
+static constexpr uint16_t ESC_BIT_CH4 = (1U << 3);
+static constexpr uint16_t ESC_BIT_YAW = (1U << 4);
+static constexpr uint16_t ESC_BIT_PITCH = (1U << 5);
+static constexpr uint16_t ESC_BIT_TRIG = (1U << 6);
+static constexpr uint16_t ESC_BIT_FRIC_L = (1U << 7);
+static constexpr uint16_t ESC_BIT_FRIC_R = (1U << 8);
+static constexpr uint16_t ESC_MASK_FIRE_CRITICAL =
+  ESC_BIT_YAW | ESC_BIT_PITCH | ESC_BIT_TRIG | ESC_BIT_FRIC_L | ESC_BIT_FRIC_R;
+static constexpr uint16_t ESC_MASK_CHASSIS_ALL =
+  ESC_BIT_CH1 | ESC_BIT_CH2 | ESC_BIT_CH3 | ESC_BIT_CH4;
 
 class Gimbal
 {
@@ -94,6 +136,7 @@ private:
 
   GimbalMode mode_ = GimbalMode::IDLE;
   GimbalState state_{};
+  std::chrono::steady_clock::time_point last_shoot_telem_tp_{};
   Eigen::Quaterniond last_q_ = Eigen::Quaterniond::Identity();
   std::deque<std::tuple<Eigen::Quaterniond, std::chrono::steady_clock::time_point>> history_;
 

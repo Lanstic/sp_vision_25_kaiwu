@@ -39,13 +39,13 @@ outpost_max_temp_lost_count: 75
 
 #####-----aimer / planner 瞄准偏置参数-----#####
 yaw_offset: 0.75 # degree，换荧光充能模块后 2.62m(-1.7cm) 与 3.55m(-2.0cm) 一致偏左0.35deg -> 1.1->0.75deg
-pitch_offset: 0.20 # degree，round22实测居中偏下~1.2cm，微抬+0.20deg收正白3中心
+pitch_offset: 1.60 # degree，round25实测真实弹速20.5m/s下偏下8cm（之前16.0m/s多补了+1.45°），+1.40°抬回白3正心
 camera_muzzle_vertical_offset_m: 0.0 # m，t_camera2gimbal.z(+0.0965m)已在solver中下移至枪口高度，避免重复补偿导致远距偏低
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.045 # s，启用双轴Preview-MPC+STM32 Hybrid AccFF后伺服滞后大降，由0.088s回收到实链路延迟0.045s
-low_speed_delay_time: 0.045 # s，实机首次测试可按靶面左右偏置在0.035~0.065s微调
+high_speed_delay_time: 0.022 # s，STM32 AccFF=580+VelFF=550 实测速度滞后仅20ms，round25 0.045s前半段偏左超前~4cm -> 收至0.022s
+low_speed_delay_time: 0.022 # s，配合20.5m/s实测真弹速与正常半径估计压回白3正心
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05

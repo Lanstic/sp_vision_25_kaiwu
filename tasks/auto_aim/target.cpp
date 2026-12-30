@@ -114,10 +114,11 @@ void Target::predict(double dt)
   } else {
     // 适配 Jetson CPU ~28 FPS (dt≈0.036s)：
     // 地面机器人不会垂直跃起，独立压低 v_z=0.5 消除全向轮半遮挡引发的周期性 z 跳变；
-    // 保持 v2 > v1 (25 vs 8)，抑制单板像素噪声误归为假横移。
-    v1 = 8.0;   // 水平线加速度方差
-    v_z = 0.5;  // 垂直线加速度方差（地面车稳态防 z 跳变）
-    v2 = 25.0;  // 角加速度方差
+    // 旋转期间(|w|>0.8)收紧水平线加速度方差 v1=2.0、放宽角加速度方差 v2=40.0，
+    // 防止单板横扫被 EKF 吸收成 ±30cm 的假中心横移与假线速度 vx/vy（round26 Real2Sim 验证）。
+    v1 = (std::abs(ekf_.x[7]) > 0.8) ? 2.0 : 8.0;
+    v_z = 0.5;
+    v2 = 40.0;
   }
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
@@ -236,28 +237,33 @@ void Target::update_ypda(const Armor & armor, int id)
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
   auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
   const double abs_face = std::abs(delta_angle);
-  const double ob_excess = std::max(0.0, abs_face - 22.0 / 57.3);
+  // 保留宽视场方位角 (yaw_var=4e-3) 给 EKF 提供完整弧度约束 w/r；
+  // 仅在大斜角 (>28°) 时温和降权俯仰与深度，既抑制轮罩遮挡跳变又不削弱斜板对 w/r 的回拉约束。
+  const double ob_excess = std::max(0.0, abs_face - 28.0 / 57.3);
   const double ob_sq = ob_excess * ob_excess;
-  // 保留宽视场方位角 (yaw_var) 给 EKF 提供完整弧度约束 w/r；
-  // 仅在大斜角 (>22°) 时对俯仰与深度软降权，吸收全向轮遮挡灯条下沿造成的 z/dist 瞬跳。
-  double yaw_var = 4e-3 * (1.0 + 1.5 * ob_sq);
-  double pitch_var = 4e-3 * (1.0 + 18.0 * ob_sq);
-  double dist_var = (std::log(abs_face + 1.0) + 1.0) * (1.0 + 6.0 * ob_sq);
-  double angle_var = std::log(std::abs(armor.ypd_in_world[2]) + 1.0) / 200.0 + 9e-2;
+  // 高度信任无深度误差的 2D 方位角 yaw_var=1.5e-3；正面深度低方差锚定中心，大斜角强降权深度。
+  double yaw_var = 1.5e-3;
+  double pitch_var = 4e-3 * (1.0 + 4.0 * ob_sq);
+  double dist_var = (std::log(abs_face + 1.0) + 0.30) * (1.0 + 10.0 * ob_sq);
+  double angle_var = std::log(std::abs(armor.ypd_in_world[2]) + 1.0) / 200.0 + 0.20;
   // 稳定旋转期间：
   // 1) 若 PnP optimize_yaw 发生平面镜像翻转（观测板面角残差 >30°），将角观测方差降权 25x；
-  // 2) 若出现中度 PnP 近缩（按长短轴最大半径 max(r1, r2) 对齐正面预测距离），对深度与板面角同步降权。
+  // 2) 对称防护：斜视/缩小框导致的偏远 PnP（obs_d > pred_front_d + 0.30m）强制降权 40x，
+  //    彻底消除此前仅降权近缩帧引起的 ekf_d 单向拉远棘轮；正面近距板(|face|<=22°)永不误降权。
   const double pred_angle = tools::limit_rad(ekf_.x[6] + id * 2 * CV_PI / armor_num_);
   const double angle_res = std::abs(tools::limit_rad(armor.ypr_in_world[0] - pred_angle));
-  const double r_max = std::clamp(std::max(ekf_.x[8], ekf_.x[8] + ekf_.x[9]), 0.14, 0.38);
+  const double r_avg = std::clamp(ekf_.x[8] + 0.5 * ekf_.x[9], 0.195, 0.34);
   const double pred_front_d =
-    std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - r_max);
+    std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - r_avg);
   if (convergened() && std::abs(ekf_.x[7]) > 0.8) {
     if (angle_res > 30.0 / 57.3) {
       angle_var *= 25.0;
     }
-    if (armor.ypd_in_world[2] < pred_front_d - 0.35) {
-      dist_var *= 6.0;
+    if (armor.ypd_in_world[2] > pred_front_d + 0.30) {
+      dist_var *= 40.0;
+      if (abs_face > 22.0 / 57.3) angle_var *= 6.0;
+    } else if (armor.ypd_in_world[2] < pred_front_d - 0.45 && abs_face > 22.0 / 57.3) {
+      dist_var *= 8.0;
       angle_var *= 10.0;
     }
   }
@@ -289,14 +295,14 @@ void Target::update_ypda(const Armor & armor, int id)
 
   ekf_.update(z, H, R, h, z_subtract);
 
-  // 物理尺寸限幅：支持矩形非圆与高低错层底盘（如 27sentry_v2: r_FB=0.244/r_LR=0.196, Δz=0.051m），
-  // 半径限幅 0.14~0.38m，长短轴差 |l| 与高低差 |h| 放宽至 ±0.15m，同时杜绝异常 PnP 吹爆几何。
+  // 物理尺寸限幅：兼顾矩形错层底盘（如 27sentry_v2 最小边 0.196m、半径差 4.8cm、高度差 5.1cm），
+  // 下限抬至 0.195m 彻底防止 EKF 把半径压扁成 0.15m 后靠假中心横移拟合圆周运动。
   if (name != ArmorName::outpost && name != ArmorName::base) {
-    ekf_.x[8] = std::clamp(ekf_.x[8], 0.14, 0.38);
-    ekf_.x[9] = std::clamp(ekf_.x[9], -0.15, 0.15);
-    ekf_.x[10] = std::clamp(ekf_.x[10], -0.15, 0.15);
-    if (ekf_.x[8] + ekf_.x[9] < 0.14) ekf_.x[9] = 0.14 - ekf_.x[8];
-    if (ekf_.x[8] + ekf_.x[9] > 0.38) ekf_.x[9] = 0.38 - ekf_.x[8];
+    ekf_.x[8] = std::clamp(ekf_.x[8], 0.195, 0.35);
+    ekf_.x[9] = std::clamp(ekf_.x[9], -0.08, 0.08);
+    ekf_.x[10] = std::clamp(ekf_.x[10], -0.10, 0.10);
+    if (ekf_.x[8] + ekf_.x[9] < 0.195) ekf_.x[9] = 0.195 - ekf_.x[8];
+    if (ekf_.x[8] + ekf_.x[9] > 0.35) ekf_.x[9] = 0.35 - ekf_.x[8];
   }
 }
 

@@ -236,6 +236,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   auto & armor = armors.front();
   solver_.solve(armor);
   close_outlier_streak_ = 0;
+  far_outlier_streak_ = 0;
 
   // 根据兵种优化初始化参数
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -258,9 +259,8 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    // 放宽 l/h 初始先验至 0.012 (σ≈11cm)，让矩形非圆/高低错层底盘在 <1.5s 内快速盲收敛，
-    // 同时保持线速度方差 (9) 与半径先验 (0.02) 收紧，防起锁期把旋转误归为横移。
-    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.012, 0.012}};
+    // 保持 P0_l=0.0035 (σ≈6cm) 防实弹近缩帧拉爆长短轴，同时保留 P0_h=0.008 (σ≈9cm) 快速收敛高低错层。
+    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.0035, 0.008}};
     target_ = Target(armor, t, 0.25, 4, P0_dig);
   }
 
@@ -283,10 +283,11 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   int updated_count = 0;
   int close_rejected_count = 0;
+  int far_rejected_count = 0;
   const auto x_pred = target_.ekf_x();
   const double pred_d = std::hypot(x_pred[0], x_pred[2], x_pred[4]);
-  const double pred_r_max = std::clamp(std::max(x_pred[8], x_pred[8] + x_pred[9]), 0.14, 0.38);
-  const double pred_front_d = std::max(0.4, pred_d - pred_r_max);
+  const double pred_r_avg = std::clamp(x_pred[8] + 0.5 * x_pred[9], 0.19, 0.34);
+  const double pred_front_d = std::max(0.4, pred_d - pred_r_avg);
   const bool check_depth_outlier = (state_ == "tracking" || state_ == "temp_lost") && pred_d > 0.5;
 
   for (auto & armor : armors) {
@@ -304,18 +305,24 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
       const double d_err = std::abs(d_over);
       const double center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
       const double obs_face_err = std::abs(tools::limit_rad(armor.ypr_in_world[0] - center_yaw));
-      const bool far_outlier = d_over > std::max(0.75, 0.22 * pred_d);
-      const bool oblique_outlier = (obs_face_err > 58.0 / 57.3 && d_err > 0.45);
-      // 突近硬拒收改按正面装甲板预测距离 pred_front_d = pred_d - r 对齐（且放宽到 25% / 0.75m），
-      // 杜绝把真实近距正面板误杀饿死 EKF；中度近缩交给 Target::update_ypda 的 R 降权吸收。
-      const bool close_outlier = (state_ == "tracking") &&
-                                 (obs_d < pred_front_d - std::max(0.75, 0.25 * pred_front_d)) &&
-                                 (close_outlier_streak_ < 3);
-      if (far_outlier || oblique_outlier || close_outlier) {
+      // 实弹/斜视缩小框会持续产生 +0.35~+1.7m 的偏远 PnP 跳变并伴随板面角镜像翻转：
+      // 极端偏远(>22%/0.75m)直接硬拒；中度偏远(>10%/0.30m)连续拦截最多 6 帧(~0.2s)，既彻底切断
+      // ekf_d 单向拉远棘轮，又不饿死真实后退目标；正面近距板(|face|<=25°)永不误杀。
+      const bool hard_far = d_over > std::max(0.75, 0.22 * pred_d);
+      const bool soft_far =
+        (state_ == "tracking") && (d_over > std::max(0.30, 0.10 * pred_d)) &&
+        (far_outlier_streak_ < 6);
+      const bool oblique_outlier = (obs_face_err > 48.0 / 57.3 && d_err > 0.28);
+      const bool close_outlier = (state_ == "tracking") && (obs_face_err > 25.0 / 57.3) &&
+                                 (obs_d < pred_front_d - std::max(0.85, 0.28 * pred_front_d)) &&
+                                 (close_outlier_streak_ < 2);
+      if (hard_far || soft_far || oblique_outlier || close_outlier) {
         if (close_outlier) close_rejected_count++;
+        if (soft_far && !hard_far) far_rejected_count++;
         tools::logger()->debug(
           "[Tracker] Reject PnP outlier: obs_d={:.2f}m pred_d={:.2f}m face={:.1f}deg{}",
-          obs_d, pred_d, obs_face_err * 57.3, close_outlier ? " (close)" : "");
+          obs_d, pred_d, obs_face_err * 57.3,
+          close_outlier ? " (close)" : (soft_far ? " (soft_far)" : ""));
         continue;
       }
     }
@@ -326,8 +333,10 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 
   if (updated_count > 0) {
     close_outlier_streak_ = 0;
-  } else if (close_rejected_count > 0) {
-    close_outlier_streak_++;
+    far_outlier_streak_ = 0;
+  } else {
+    if (close_rejected_count > 0) close_outlier_streak_++;
+    if (far_rejected_count > 0) far_outlier_streak_++;
   }
 
   return updated_count > 0;

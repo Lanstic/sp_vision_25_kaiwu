@@ -18,6 +18,9 @@ namespace
 constexpr uint8_t ROBOT_COMM_SOF = 0x5AU;
 constexpr uint8_t ROBOT_COMM_CMD_ID = 0x01U;
 constexpr uint8_t ROBOT_COMM_IMU_ID = 0x02U;
+constexpr uint8_t ROBOT_COMM_ROBOT_INFO_ID = 0x03U;
+constexpr uint8_t ROBOT_COMM_JOINT_STATE_ID = 0x0CU;
+constexpr uint8_t ROBOT_COMM_SHOOT_TELEMETRY_ID = 0x0DU;
 constexpr uint8_t ROBOT_COMM_CMD_DATA_SIZE = 43U;
 constexpr uint8_t ROBOT_COMM_MAX_DATA_SIZE = 200U;
 
@@ -61,7 +64,52 @@ struct __attribute__((packed)) RobotCommControl
   uint16_t crc16;
 };
 
+struct __attribute__((packed)) RobotCommRobotInfo
+{
+  RobotCommHeader header;
+  uint32_t timestamp;
+  uint16_t type;
+  uint8_t state;
+  uint16_t crc16;
+};
+
+struct __attribute__((packed)) RobotCommJoint
+{
+  RobotCommHeader header;
+  uint32_t timestamp;
+  float pitch;
+  float yaw;
+  float pitch_set;
+  float yaw_set;
+  uint16_t crc16;
+};
+
+struct __attribute__((packed)) RobotCommShootTelemetry
+{
+  RobotCommHeader header;
+  uint32_t timestamp;
+  int16_t fric1_rpm;
+  int16_t fric2_rpm;
+  int16_t trig_rpm;
+  int16_t yaw_current;
+  int16_t pitch_current;
+  int16_t fric1_current;
+  int16_t fric2_current;
+  int16_t trig_current;
+  uint8_t fric1_temp;
+  uint8_t fric2_temp;
+  uint8_t yaw_temp;
+  uint8_t pitch_temp;
+  uint16_t esc_online_mask;
+  uint8_t shoot_mode;
+  uint8_t shoot_flags;
+  uint16_t crc16;
+};
+
 static_assert(sizeof(RobotCommImu) == 34U);
+static_assert(sizeof(RobotCommRobotInfo) == 13U);
+static_assert(sizeof(RobotCommJoint) == 26U);
+static_assert(sizeof(RobotCommShootTelemetry) == 34U);
 static_assert(sizeof(RobotCommControl) == 49U);
 
 Eigen::Quaterniond euler_to_quaternion(float yaw, float pitch, float roll)
@@ -113,7 +161,15 @@ GimbalMode Gimbal::mode() const
 GimbalState Gimbal::state() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  return state_;
+  GimbalState copy = state_;
+  if (copy.shoot_telem_valid) {
+    copy.shoot_telem_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - last_shoot_telem_tp_)
+                                .count();
+  } else {
+    copy.shoot_telem_age_ms = 999999;
+  }
+  return copy;
 }
 
 std::string Gimbal::str(GimbalMode mode) const
@@ -343,7 +399,63 @@ void Gimbal::read_thread()
         state_.pitch_vel = imu.pitch_vel;
         state_.bullet_speed = bullet_speed_default_;
         state_.bullet_count = 0U;
+        state_.imu_rx_count++;
         mode_ = GimbalMode::AUTO_AIM;
+      } else if (
+        buffer[2] == ROBOT_COMM_ROBOT_INFO_ID && buffer.size() == sizeof(RobotCommRobotInfo)) {
+        RobotCommRobotInfo info;
+        std::memcpy(&info, buffer.data(), sizeof(info));
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.robot_info_valid = true;
+        state_.robot_info_state = info.state;
+        state_.robot_info_rx_count++;
+        if (!state_.shoot_telem_valid) {
+          uint16_t fallback_mask = 0U;
+          if (info.state & 0x01U) fallback_mask |= ESC_MASK_CHASSIS_ALL;
+          if (info.state & 0x40U) fallback_mask |= ESC_BIT_YAW;
+          if (info.state & 0x80U) fallback_mask |= ESC_BIT_PITCH;
+          if ((info.state & 0x02U) && !(info.state & 0xC0U)) {
+            fallback_mask |= (ESC_BIT_YAW | ESC_BIT_PITCH);
+          }
+          if (info.state & 0x04U) fallback_mask |= ESC_BIT_TRIG;
+          if (info.state & 0x08U) fallback_mask |= ESC_BIT_FRIC_L;
+          if (info.state & 0x10U) fallback_mask |= ESC_BIT_FRIC_R;
+          state_.esc_online_mask = fallback_mask;
+        }
+      } else if (
+        buffer[2] == ROBOT_COMM_JOINT_STATE_ID && buffer.size() == sizeof(RobotCommJoint)) {
+        RobotCommJoint joint;
+        std::memcpy(&joint, buffer.data(), sizeof(joint));
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.joint_pitch = joint.pitch;
+        state_.joint_yaw = joint.yaw;
+        state_.joint_pitch_set = joint.pitch_set;
+        state_.joint_yaw_set = joint.yaw_set;
+      } else if (
+        buffer[2] == ROBOT_COMM_SHOOT_TELEMETRY_ID &&
+        buffer.size() == sizeof(RobotCommShootTelemetry)) {
+        RobotCommShootTelemetry st;
+        std::memcpy(&st, buffer.data(), sizeof(st));
+        const auto receive_time = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.shoot_telem_valid = true;
+        state_.esc_online_mask = st.esc_online_mask;
+        state_.shoot_mode = st.shoot_mode;
+        state_.shoot_flags = st.shoot_flags;
+        state_.fric1_rpm = st.fric1_rpm;
+        state_.fric2_rpm = st.fric2_rpm;
+        state_.trig_rpm = st.trig_rpm;
+        state_.yaw_current = st.yaw_current;
+        state_.pitch_current = st.pitch_current;
+        state_.fric1_current = st.fric1_current;
+        state_.fric2_current = st.fric2_current;
+        state_.trig_current = st.trig_current;
+        state_.fric1_temp = st.fric1_temp;
+        state_.fric2_temp = st.fric2_temp;
+        state_.yaw_temp = st.yaw_temp;
+        state_.pitch_temp = st.pitch_temp;
+        state_.shoot_telem_rx_count++;
+        last_shoot_telem_tp_ = receive_time;
       }
 
       error_count = 0;
