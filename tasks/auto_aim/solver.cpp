@@ -255,9 +255,12 @@ double Solver::armor_reprojection_error(
   const Armor & armor, double yaw, const double & inclined) const
 {
   auto image_points = reproject_armor(armor.xyz_in_world, yaw, armor.type, armor.name);
-  // Real2Sim 真像素验证：SJTU_cost 按倾角权重融合边斜率与像素差，
-  // 消除 -20°~+10° 平面 PnP 镜像翻转，将慢转/变速小陀螺 EKF w 抖动由 ±1.12 压至 ±0.18 rad/s。
-  return SJTU_cost(image_points, armor.points, inclined);
+  // 2026-12-30 实机对比验证：SJTU_cost 在 0° 附近 sin(inclined)=0 会忽略像素误差、完全依赖
+  // 3.5m 处仅 ~40px 宽的上下边斜率，实机 YOLOv5 角点噪声下会导致 EKF w 在 0~+1 rad/s 滞留 6s；
+  // 保留 L2 像素重投影误差可 0.5s 极速锁死 w=-2.88±0.35 rad/s。
+  auto error = 0.0;
+  for (int i = 0; i < 4; i++) error += cv::norm(armor.points[i] - image_points[i]);
+  return error;
 }
 
 // 世界坐标到像素坐标的转换
