@@ -1,12 +1,17 @@
 """Build a self-contained local index for rendered files. No network or server."""
 
+import argparse
 import json
+from pathlib import Path
 
 import cv2
 
 from detector import BASE
 
 videos = [
+    ("compare_B7", "蓝 7 · 同帧对照", "clip70_adaptive"),
+    ("compare_R3", "红 3 · 同帧对照", "clip49_adaptive"),
+    ("stable_B7", "蓝 7 · 双窗回放", "clip70_adaptive"),
     ("B7_3m", "蓝 7 · 3 米旋转", "clip70_wide"),
     ("B7_2m", "蓝 7 · 2 米俯拍", "clip40_wide"),
     ("B7_5m", "蓝 7 · 5 米远景", "clip21_wide"),
@@ -22,6 +27,8 @@ def build(dest):
         path = dest / (key + ".mp4")
         if not path.is_file():
             continue
+        if key == "red_blue" and (dest / "simulation_adaptive_vote.json").is_file():
+            log = "simulation_adaptive_vote"
         data = json.loads((dest / (log + ".json")).read_text(encoding="utf8"))
         cap = cv2.VideoCapture(str(path))
         n = len(data) if isinstance(data, list) else len(data["frames"])
@@ -34,15 +41,44 @@ def build(dest):
                 raise ValueError(f"Invalid video at {path} frame {i}")
         cap.release()
         print(key, n, "frames verified")
+        changes = []
         if isinstance(data, list):
             text = "仅用于图像仿真。两张手工标角的真实装甲板贴图经过形变、模糊、变暗和暂时消失。"
             team = "X"
         else:
             s = data["result"]
-            text = f"共 {n} 帧，{s['seen']} 帧含预期编号，其中 {s['multi']} 帧同时输出至少两块同编号装甲板。"
-            team = data["expected"][0]
+            team = (
+                data.get("expected")
+                or key.removeprefix("compare_").removeprefix("stable_")
+            )[0]
+            text = f"共 {n} 帧，{s['frames_with_box']} 帧有输出。"
+            if "seen" in s:
+                text = f"共 {n} 帧，{s['seen']} 帧含预期编号，其中 {s['multi']} 帧同时输出至少两块同编号装甲板。"
+            if key.startswith("compare_"):
+                old = json.loads(
+                    (dest / (log.replace("_adaptive", "_wide") + ".json")).read_text(
+                        encoding="utf8"
+                    )
+                )
+                changes = [
+                    i
+                    for i, (a, b) in enumerate(
+                        zip(old["frames"], data["frames"], strict=True)
+                    )
+                    if len(a["detections"]) != len(b["detections"])
+                ]
+                r = old["result"]
+                text = f"双板帧 {r['dual']} → {s['dual']}，中位耗时 {r['p50_ms']:.2f} → {s['p50_ms']:.2f} ms。共 {n} 帧，其中 {len(changes)} 帧的检测数量不同。"
         cards.append(
-            {"key": key, "title": title, "log": log, "team": team, "text": text, "n": n}
+            {
+                "key": key,
+                "title": title,
+                "log": log,
+                "team": team,
+                "text": text,
+                "n": n,
+                "changes": changes,
+            }
         )
     if not cards:
         raise SystemExit("Render videos first")
@@ -65,18 +101,23 @@ img{width:86px;border-radius:4px}small,p{color:#acbbca}small{display:block}video
 .meta{margin:18px 0 8px}.meta b{font-size:21px}.meta a{margin-left:auto}p{margin:6px 0}
 @media(max-width:920px){main{grid-template-columns:1fr}aside{grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}}
 </style><header><h1><strong>RM 2027</strong>装甲板回放</h1><nav><button data-f="all">全部</button><button data-f="B">蓝方</button><button data-f="R">红方</button><button data-f="X">混合仿真</button></nav></header>
-<main><section><video playsinline controls preload="metadata"></video><div class="meta"><b id="title"></b><button id="prev">上一帧</button><button id="next">下一帧</button><a id="log" download>逐帧 JSON ↓</a></div><p id="desc"></p><small>真实片段来自官方无框视频。编号出现次数不能衡量每块板的召回率。视频中的耗时是本机单帧处理记录。</small></section><aside></aside></main>
+<main><section><video playsinline controls preload="metadata"></video><div class="meta"><b id="title"></b><button id="prev">上一帧</button><button id="next">下一帧</button><button id="diff">下一处差异</button><a id="log" download>逐帧 JSON ↓</a></div><p id="desc"></p><small>真实片段来自官方无框视频。编号出现次数不能衡量每块板的召回率。视频中的耗时是本机单帧处理记录。</small></section><aside></aside></main>
 <script>
 const all=@@VIDEOS@@,q=x=>document.querySelector(x),v=q('video');let current;
 function select(a){current=a;v.poster=a.key+'.jpg';v.src=a.key+'.mp4';q('#title').textContent=a.title;q('#log').href=a.log+'.json';q('#desc').textContent=a.text;
+q('#diff').hidden=!a.changes.length;
 document.querySelectorAll('aside button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===a.key))}
 function load(f){let list=all.filter(a=>f==='all'||a.team===f);if(!list.length)return;
 document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.f===f));q('aside').replaceChildren();
 for(let a of list){let b=document.createElement('button');b.dataset.k=a.key;b.innerHTML='<img alt="" src="'+a.key+'.jpg"><span>'+a.title+'<small>'+a.n+' 帧</small></span>';b.onclick=()=>select(a);q('aside').append(b)}select(list[0])}
 document.querySelectorAll('nav button').forEach(b=>{b.disabled=b.dataset.f!=='all'&&!all.some(a=>a.team===b.dataset.f);b.onclick=()=>load(b.dataset.f)});
 function move(i){v.pause();if(isFinite(v.duration)){let step=v.duration/current.n;v.currentTime=Math.max(0,Math.min(v.duration-step*.5,(Math.floor(v.currentTime/step+.0001)+i+.5)*step))}}
+q('#diff').onclick=()=>{if(!isFinite(v.duration))return;v.pause();const step=v.duration/current.n;
+const frame=Math.floor(v.currentTime/step+.0001);const hit=current.changes.find(i=>i>frame)??current.changes[0];v.currentTime=(hit+.5)*step};
 q('#prev').onclick=()=>move(-1);q('#next').onclick=()=>move(1);load('all')
 </script></html>"""
 
 if __name__ == "__main__":
-    build(BASE / "results")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dest", type=Path, default=BASE / "results")
+    build(parser.parse_args().dest)

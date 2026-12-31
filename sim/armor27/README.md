@@ -2,7 +2,7 @@
 
 本目录可独立运行。输入是本地录像或静态样图。输出包括逐帧 JSON、带全景和两个局部视窗的 H.264 视频、可按红蓝筛选的本地回放页。没有打开相机、串口、云台、发射机构或远程控制接口。
 
-[打开首轮评测报告](RESULTS.md)
+[第二轮实测与复现](ADAPTIVE.md) · [首轮评测](RESULTS.md)
 
 ## 复现
 
@@ -21,6 +21,23 @@ python -m unittest -v
 ```
 
 模型使用 OpenVINO IR。prepare.py 核验两个仓库的版本和 14 个模型文件的 SHA-256，XML 按 LF 统一换行。旧版模型由 git show 从哨兵旧版本读取。无需运行上游脚本或加载 pickle。
+
+## 双板对照与长录像
+
+完成模型准备后，运行以下命令生成同帧对照、稳定双窗和网页索引。打开 results/index.html，按“下一处差异”检查两种算法输出数量不同的帧。
+
+```powershell
+python official.py clips 70
+python audit.py clips/clip70.mp4 --label B7 --dest results
+python spotcheck.py results/clip70_wide.json results/clip70_adaptive.json
+python compare_video.py clips/clip70.mp4 results/clip70_wide.json results/clip70_adaptive.json results/compare_B7.mp4
+python render.py clips/clip70.mp4 results/clip70_adaptive.json results/stable_B7.mp4
+python gallery.py
+```
+
+自己的无框片源可以直接运行 `python measure.py input.mp4 --model adaptive`。这会输出 results/input_adaptive.json。按需调用 render.py 输出视频。使用 `--area-order` 可以对比原来的面积排序。放大窗的连续性只影响展示。新模型模式需要显式指定，默认仍为 side。
+
+运行 `python soak.py input.mp4 --model adaptive --window 450` 可按窗口记录推理耗时和进程内存。measure.py 和 soak.py 默认用两个解码线程，可以用 `--decode-threads 0` 恢复自动线程数。长录像优先用 measure.py，audit.py、渲染器和性能报告汇总阶段会把测量记录读入内存。
 
 ## 视频
 

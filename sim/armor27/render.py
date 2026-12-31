@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from measure import media
+from panels import Panels, area
 
 INK = (27, 20, 14)
 PANEL = (42, 32, 23)
@@ -83,15 +84,11 @@ def draw(im, points, detail=False):
             txt(im, x + 4, y, s, 16, GOLD if i == 0 else WHITE, True, True)
 
 
-def area(d):
-    return cv2.contourArea(np.float32(d["corners"]))
-
-
 def color(d):
     return BLUE if d["label"][0] == "B" else RED
 
 
-def details(out, src, d, k):
+def details(out, src, d, k, panel=None):
     y = 90 + 348 * k
     rect(out, 1228, y, 348, 336, PANEL)
     txt(out, 1246, y + 24, f"0{k + 1}", 18, MUTED, True, True)
@@ -103,8 +100,8 @@ def details(out, src, d, k):
         return
     pts = np.array(d["corners"])
     a, b = pts.min(0), pts.max(0)
-    cx, cy = (a + b) / 2
-    zoom = min(185 / (b - a)[0], 173 / (b - a)[1])
+    cx, cy = panel.center if panel else (a + b) / 2
+    zoom = panel.zoom if panel else min(185 / (b - a)[0], 173 / (b - a)[1])
     txt(out, 1287, y + 24, d["label"], 26, color(d), True, True)
     txt(out, 1346, y + 24, f"{d['score']:.3f}", 20, WHITE, True, True)
     txt(
@@ -120,6 +117,9 @@ def details(out, src, d, k):
     m = np.float64([[zoom, 0, 162 - zoom * cx], [0, zoom, 138 - zoom * cy]])
     crop = cv2.warpAffine(src, m, (324, 276), flags=cv2.INTER_CUBIC, borderValue=INK)
     draw(crop, (pts - [cx, cy]) * zoom + [162, 138], True)
+    if d.get("review"):
+        rect(crop, 0, 0, 82, 24, INK)
+        txt(crop, 6, 12, "二次确认", 16, GOLD, True)
     out[y + 48 : y + 324, 1240:1564] = crop
 
 
@@ -148,7 +148,7 @@ def template(info, title):
     return out
 
 
-def compose(src, info, base, i):
+def compose(src, info, base, i, panels=None):
     out = base.copy()
     frames = info["frames"]
     f = frames[i]
@@ -170,7 +170,11 @@ def compose(src, info, base, i):
             txt(scene, x + 11, y + 12, d["label"], 19, color(d), True, True)
     out[dy : dy + sh, dx : dx + sw] = scene
     for k in range(2):
-        details(out, src, ds[k] if k < len(ds) else None, k)
+        if panels is None:
+            details(out, src, ds[k] if k < len(ds) else None, k)
+        else:
+            p = panels[k]
+            details(out, src, p.detection if p else None, k, p)
     txt(out, 1344, 42, str(len(ds)), 28, MINT, True, True)
     txt(out, 1410, 42, f"{f['ms']:6.1f} ms", 22, WHITE, True, True)
     x = 24 + int((i + 0.5) / len(frames) * 1552)
@@ -232,7 +236,9 @@ def encode(output, fps):
     )
 
 
-def render(path, measurement, dest, title, poster=False):
+def render(path, measurement, dest, title, poster=False, stable=True):
+    if path.resolve() == dest.resolve():
+        raise ValueError("Choose an output distinct from the input video")
     info = json.loads(measurement.read_text(encoding="utf8"))
     cap, shape, fps = media(path)
     if (
@@ -243,6 +249,7 @@ def render(path, measurement, dest, title, poster=False):
         raise ValueError("Measurement and video do not match")
     dest.parent.mkdir(exist_ok=True, parents=True)
     base = template(info, title)
+    views = Panels() if stable else None
     idx = -1
     proc = None
     preview = next(
@@ -256,12 +263,13 @@ def render(path, measurement, dest, title, poster=False):
                 if not cap.grab():
                     raise OSError(f"Missing source frame {idx + 1}")
                 idx += 1
+            panels = views.step(f["detections"]) if views else None
             if poster and i != preview:
                 continue
             ok, im = cap.retrieve()
             if not ok:
                 raise OSError(f"Failed at {idx}")
-            out = compose(im, info, base, i)
+            out = compose(im, info, base, i, panels)
             if i == preview:
                 cv2.imwrite(
                     str(dest.with_suffix(".jpg")), out, [cv2.IMWRITE_JPEG_QUALITY, 96]
@@ -286,5 +294,10 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("--title", default="离线视觉测试")
     p.add_argument("--poster", action="store_true")
+    p.add_argument(
+        "--area-order",
+        action="store_true",
+        help="Use the original per-frame panel order",
+    )
     a = p.parse_args()
-    render(a.source, a.json, a.output, a.title, a.poster)
+    render(a.source, a.json, a.output, a.title, a.poster, not a.area_order)

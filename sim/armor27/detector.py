@@ -8,11 +8,11 @@ import openvino as ov
 
 BASE = Path(__file__).resolve().parent
 LABELS = ("B1", "B3", "B4", "B7", "R1", "R3", "R4", "R7")
-MODELS = ("legacy", "v1", "side", "n16", "n8", "s16", "s8", "wide")
+MODELS = ("legacy", "v1", "side", "n16", "n8", "s16", "s8", "wide", "adaptive")
 
 
 def weights(model, assets):
-    if model == "wide":
+    if model in ("wide", "adaptive"):
         model = "side"
     if model == "legacy":
         return assets / "yolov5.xml"
@@ -23,8 +23,13 @@ def weights(model, assets):
     return assets / f"{model}.xml"
 
 
-def compact_ir(net):
-    """Crop the 160 x 160 stride-4 output grid to 96 x 160 before shape inference."""
+def compact_ir(net, width=640, height=384):
+    """Crop both axes of the stride-4 grid, keeping the original row pitch."""
+    if not (0 < width <= 640 and 0 < height <= 640 and width % 8 == height % 8 == 0):
+        raise ValueError("IR dimensions must be multiples of 8 up to 640")
+    indices = (
+        np.arange(160 * 160).reshape(160, 160)[: height // 4, : width // 4].ravel()
+    )
     changed = 0
     for op in net.get_ops():
         if op.get_type_name() != "Constant":
@@ -35,14 +40,14 @@ def compact_ir(net):
         a = op.get_data()
         if shape == [25600, 8] and not np.array_equal(a[160, :2], [2, 6]):
             raise ValueError("Unrecognized center grid")
-        trimmed = np.take(a, range(15360), axis=shape.index(25600))
+        trimmed = np.take(a, indices, axis=shape.index(25600))
         op.output(0).replace(ov.opset13.constant(trimmed).output(0))
         changed += 1
     if changed != 2:
         raise ValueError("Unexpected side model revision")
-    net.get_parameters()[0].set_partial_shape(ov.PartialShape([1, 3, 384, 640]))
+    net.get_parameters()[0].set_partial_shape(ov.PartialShape([1, 3, height, width]))
     net.validate_nodes_and_infer_types()
-    if list(net.output().shape) != [1, 15360, 22]:
+    if list(net.output().shape) != [1, len(indices), 22]:
         raise ValueError("Unexpected compact output")
     return net
 
@@ -125,19 +130,28 @@ class Detector:
             raise FileNotFoundError(f"{path}: run prepare.py first")
         core = ov.Core()
         net = core.read_model(str(path))
-        self.height = 384 if model == "wide" else 640
+        self.height = 384 if model in ("wide", "adaptive") else 640
+        self.req = self.compile(core, net, 640, self.height, threads)
+        if model == "adaptive":
+            from adaptive import TILE
+
+            self.small = self.compile(core, core.read_model(str(path)), *TILE, threads)
+        self.last_mode = "full"
+
+    @staticmethod
+    def compile(core, net, width, height, threads):
         prep = ov.preprocess.PrePostProcessor(
-            compact_ir(net) if model == "wide" else net
+            compact_ir(net, width, height) if (width, height) != (640, 640) else net
         )
         inp = prep.input()
         inp.tensor().set_element_type(ov.Type.u8).set_shape(
-            [1, self.height, 640, 3]
+            [1, height, width, 3]
         ).set_layout(ov.Layout("NHWC")).set_color_format(ov.preprocess.ColorFormat.BGR)
         inp.model().set_layout(ov.Layout("NCHW"))
         inp.preprocess().convert_element_type(ov.Type.f32).convert_color(
             ov.preprocess.ColorFormat.RGB
         ).scale(255.0)
-        self.req = core.compile_model(
+        return core.compile_model(
             prep.build(),
             "CPU",
             {"INFERENCE_NUM_THREADS": threads, "PERFORMANCE_HINT": "LATENCY"},
@@ -145,12 +159,23 @@ class Detector:
 
     def __call__(self, im, threshold=None, team="all"):
         threshold = (
-            (0.7 if self.model in ("legacy", "v1", "side", "wide") else 0.35)
+            (
+                0.7
+                if self.model in ("legacy", "v1", "side", "wide", "adaptive")
+                else 0.35
+            )
             if threshold is None
             else threshold
         )
         if not 0 < threshold < 1:
             raise ValueError("threshold must be in (0,1)")
         buf, offset, ratio = letterbox(im, self.center, self.height)
+        if self.model == "adaptive":
+            from adaptive import detect
+
+            ds, self.last_mode = detect(
+                self, buf, offset, ratio, im.shape, threshold, team
+            )
+            return ds
         out = self.req.infer([buf], share_inputs=True, share_outputs=True)[0][0]
         return decode(out, offset, ratio, im.shape, threshold, team)
