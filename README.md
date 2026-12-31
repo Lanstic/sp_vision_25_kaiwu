@@ -1,0 +1,68 @@
+# RM 2027 新装甲板离线回放
+
+本目录可独立运行。输入是本地录像或静态样图。输出包括逐帧 JSON、带全景和两个局部视窗的 H.264 视频、可按红蓝筛选的本地回放页。没有打开相机、串口、云台、发射机构或远程控制接口。
+
+[打开首轮评测报告](RESULTS.md)
+
+## 复现
+
+Windows 使用 Python 3.14，以下命令在本目录执行。需要 Git、可访问上游公开仓库的网络环境和中文字体。每份上游模型保留其原有权利归属，本仓库不分发权重。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+git clone --no-checkout https://github.com/SIT-OneToThree/sp_vision_25_kaiwu.git checkouts/side
+git -C checkouts/side switch --detach 08cc437cf8318f8cbcb8e3d89e08d2a0213720ed
+git clone --no-checkout https://github.com/PaiJiang153/rm2027-armor-yolo-pose.git checkouts/infantry
+git -C checkouts/infantry switch --detach df51121f74f6369cdb3aa77fee3522e6a756a217
+python prepare.py checkouts
+python -m unittest -v
+```
+
+模型使用 OpenVINO IR。prepare.py 核验两个仓库的版本和 14 个模型文件的 SHA-256，XML 按 LF 统一换行。旧版模型由 git show 从哨兵旧版本读取。无需运行上游脚本或加载 pickle。
+
+## 视频
+
+```powershell
+python official.py clips 11 21 40 49 70
+python measure.py clips/clip70.mp4 --model wide --label B7
+python render.py clips/clip70.mp4 results/clip70_wide.json results/B7_3m.mp4 --title "蓝方 7 号    /    3 m 平视旋转"
+python gallery.py
+```
+
+打开 results/index.html。official.py 只取所选视频的 ZIP64 区段并校验 CRC。去掉片段编号可列目录。gallery.py 按 videos 列表中的文件名收录已完成的演示，核对总帧数及首、中、尾画面。对自己的视频可直接执行以下命令。
+
+```powershell
+python measure.py input.mp4 --model wide --team all
+python render.py input.mp4 results/input_wide.json results/input.mp4 --title "离线测试"
+```
+
+- `--team all|B|R` 过滤识别输出。网页红蓝按钮按片段筛选。`--label B7` 只在推理结束后计数，不能用来限制预测类别。
+- 默认按源帧率取最接近 30 fps 的整数步长。`--fps 120` 可对不超过 120 fps 的输入逐帧处理。导出播放速率和推理速度是两项独立指标。
+- 对有固定画中画的输入可加 `--ignore-pip` 屏蔽右上角宽 34%、高 57% 的区域。它不会消除主画面的烧录线条。正式评测请用干净原片。
+- 输出角点相对于原片，依次左上、左下、右下、右上。函数 tongji_order 转成同济 2025 Armor.points 的左上、右上、右下、左下。未假定新装甲板的实际尺寸。
+- 原始检测按帧独立输出。执行 `python vote.py results/input_wide.json` 可单独生成编号投票版本。只有同色框连续两帧编号一致、与当前帧对应唯一且外接框 IoU 至少 0.4 时才改变当前编号。原编号保存在 raw_label，score 仍为原模型的分数。该选项可能使真实换号延后一帧，断帧立即清空，无历史补框。
+- `side` 对应哨兵侧板权重。`wide` 在内存中将输入改为 640×384，并按步长 4 同步裁减坐标网格。16∶9 输入保留同样的有效像素。对更窄或竖屏素材优先用 side，wide 会缩小有效内容。
+
+## 评测与仿真
+
+```powershell
+python bench.py
+python compare.py
+python simulate.py clips --models wide
+python vote.py results/simulation_wide.json
+python sim_video.py clips
+python gallery.py
+```
+
+bench.py 对旧模型、哨兵两版、步兵 n/s 两种精度和 wide 测原图、运动模糊、降亮度、JPEG 压缩和缩小还原。样图来自步兵仓库的校准集，文件名只说明预期编号。compare.py 交替运行 side 与 wide，时间包含预处理、推理与后处理，排除解码、模型编译和绘制。
+
+simulate.py 取官方片段 70 和 11 首帧的两张手工标角贴图，施加可复现的平移、形变、模糊、变暗和红蓝分时消失。每帧每个编号最多一块，编号正确且四角平均欧氏误差不超过 8 像素计为匹配。单独统计缺席类别误报。误差是相对人工近似标角的图像像素误差，仅在 640×360 仿真坐标中成立。该场景无法验证真实测距、多车同号关联或控制效果。
+
+## 版本和参考
+
+- [大赛官方原片页面](https://bbs.robomaster.com/wiki/20204847/2320889?source=7)及[哨兵公开说明](https://github.com/SIT-OneToThree/sp_vision_25_kaiwu/blob/08cc437cf8318f8cbcb8e3d89e08d2a0213720ed/docs/armor_2027.md)用于定位新样式视频。下载器按固定版本的归档大小和索引校验内容。
+- [旧哨兵基线](https://github.com/SIT-OneToThree/sp_vision_25_kaiwu/tree/b5abb64c3b97f896522ea1e1df0c9445ff8b5770)和[新侧板分支提交](https://github.com/SIT-OneToThree/sp_vision_25_kaiwu/tree/08cc437cf8318f8cbcb8e3d89e08d2a0213720ed)用于比较 22 列输出的模型。
+- [步兵 YOLO11 Pose](https://github.com/PaiJiang153/rm2027-armor-yolo-pose/tree/df51121f74f6369cdb3aa77fee3522e6a756a217)提供四个对照模型、80 张校准图和角点约定。
+- [同济 2025](https://github.com/TongjiSuperPower/sp_vision_25/tree/8392f7a16e3a9b261c656ad943a16cd495dfc9f4/tasks/auto_aim)用于核对四角次序和装甲板数据接口。[同济 2026 教程第五讲](https://github.com/TongjiSuperPower/sp_vision_tutorial_26/tree/2bb6179ef9900bd1e5e815c287994d7357e62fe4/lecture5)用于参考仿真真值和观测分离的结构。本项目只在图像平面做仿真，未移植三维 EKF 或实机控制链。

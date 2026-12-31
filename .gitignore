@@ -1,0 +1,17 @@
+models/
+results/
+__pycache__/
+*.pyc
+.venv/
+*.mp4
+*.avi
+*.bin
+*.xml
+*.pt
+*.onnx
+*.engine
+*.partial
+*.zip
+.env
+checkouts/
+clips/
