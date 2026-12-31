@@ -1,8 +1,21 @@
+# Local inputs, downloads and generated reports
+checkouts/
+clips/
 models/
 results/
+*.partial
+*.tmp
+*.zip
+
+# Keep this module usable as a standalone checkout
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+.env
+.pytest_cache/
+.ruff_cache/
+
+# Local video files and model weights
 *.mp4
 *.avi
 *.bin
@@ -10,8 +23,3 @@ __pycache__/
 *.pt
 *.onnx
 *.engine
-*.partial
-*.zip
-.env
-checkouts/
-clips/

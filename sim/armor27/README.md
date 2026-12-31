@@ -1,10 +1,19 @@
 # RM 2027 新装甲板离线回放
 
-本目录可独立运行。输入是本地录像或静态样图。输出包括逐帧 JSON、带全景和两个局部视窗的 H.264 视频、可按红蓝筛选的本地回放页。没有打开相机、串口、云台、发射机构或远程控制接口。
+用本地无框录像检查红蓝编号、四角坐标和双板显示。运行时不需要相机、串口或 ROS 2。所有命令均在本目录执行。
 
 [第二轮实测与复现](ADAPTIVE.md) · [首轮评测](RESULTS.md)
 
-## 复现
+| 任务 | 入口 | 输出 |
+| --- | --- | --- |
+| 首次准备 | [prepare.py](prepare.py) · [official.py](official.py) | 本地模型、校准样本、可选的官方片段 |
+| 检查自己的录像 | [measure.py](measure.py) · [render.py](render.py) | 逐帧 JSON 和带双窗的 MP4 |
+| 比较同一帧的两种检测方法 | [audit.py](audit.py) · [compare_video.py](compare_video.py) · [spotcheck.py](spotcheck.py) | 同帧视频、时延统计和位置抽查 |
+| 查看演示或排查卡顿 | [gallery.py](gallery.py) · [soak.py](soak.py) | 回放页或分段性能记录 |
+| 回归测试 | [test_replay.py](test_replay.py) · [test_adaptive.py](test_adaptive.py) · [bench.py](bench.py) · [compare.py](compare.py) | 单元测试、模型对照和一致性记录 |
+| 红蓝交替仿真 | [simulate.py](simulate.py) · [vote.py](vote.py) · [sim_video.py](sim_video.py) | 仿真记录和可视化视频 |
+
+## 首次准备
 
 Windows 使用 Python 3.14，以下命令在本目录执行。需要 Git、可访问上游公开仓库的网络环境和中文字体。每份上游模型保留其原有权利归属，本仓库不分发权重。
 
@@ -22,7 +31,18 @@ python -m unittest -v
 
 模型使用 OpenVINO IR。prepare.py 核验两个仓库的版本和 14 个模型文件的 SHA-256，XML 按 LF 统一换行。旧版模型由 git show 从哨兵旧版本读取。无需运行上游脚本或加载 pickle。
 
-## 双板对照与长录像
+## 用自己的录像
+
+把录像放到 `clips/input.mp4`。原片分辨率为 16∶9 时可以先试 `adaptive`。窄画面或竖屏优先试 `side`。省略 `--model` 时默认使用 `side`。
+
+```powershell
+python measure.py clips/input.mp4 --model adaptive --team all
+python render.py clips/input.mp4 results/input_adaptive.json results/input.mp4
+```
+
+播放器可直接打开 `results/input.mp4`。改用其他模式时，第二条命令中的 JSON 文件名也要换成相应的 `input_模式名.json`。加 `--area-order` 可比较原来的面积排序。双窗的顺序和缩放只影响展示。
+
+## 官方片段同帧对照
 
 完成模型准备后，运行以下命令生成同帧对照、稳定双窗和网页索引。打开 results/index.html，按“下一处差异”检查两种算法输出数量不同的帧。
 
@@ -35,31 +55,29 @@ python render.py clips/clip70.mp4 results/clip70_adaptive.json results/stable_B7
 python gallery.py
 ```
 
-自己的无框片源可以直接运行 `python measure.py input.mp4 --model adaptive`。这会输出 results/input_adaptive.json。按需调用 render.py 输出视频。使用 `--area-order` 可以对比原来的面积排序。放大窗的连续性只影响展示。新模型模式需要显式指定，默认仍为 side。
-
-运行 `python soak.py input.mp4 --model adaptive --window 450` 可按窗口记录推理耗时和进程内存。measure.py 和 soak.py 默认用两个解码线程，可以用 `--decode-threads 0` 恢复自动线程数。长录像优先用 measure.py，audit.py、渲染器和性能报告汇总阶段会把测量记录读入内存。
-
-## 视频
+以下命令可给同一个网页增加整帧回放。已运行上面的 `audit.py` 时可直接跳到 `render.py`。
 
 ```powershell
-python official.py clips 11 21 40 49 70
+python official.py clips 70
 python measure.py clips/clip70.mp4 --model wide --label B7
 python render.py clips/clip70.mp4 results/clip70_wide.json results/B7_3m.mp4 --title "蓝方 7 号    /    3 m 平视旋转"
 python gallery.py
 ```
 
-打开 results/index.html。official.py 只取所选视频的 ZIP64 区段并校验 CRC。去掉片段编号可列目录。gallery.py 按 videos 列表中的文件名收录已完成的演示，核对总帧数及首、中、尾画面。对自己的视频可直接执行以下命令。
+official.py 只取所选视频的 ZIP64 区段并校验 CRC。去掉片段编号可列目录。gallery.py 按 videos 列表中的文件名收录已完成的演示，核对总帧数及首、中、尾画面。
+
+## 长录像与参数
 
 ```powershell
-python measure.py input.mp4 --model wide --team all
-python render.py input.mp4 results/input_wide.json results/input.mp4 --title "离线测试"
+python soak.py clips/input.mp4 --model adaptive --window 450
 ```
 
-- `--team all|B|R` 过滤识别输出。网页红蓝按钮按片段筛选。`--label B7` 只在推理结束后计数，不能用来限制预测类别。
+- `soak.py` 按窗口记录时延和内存。measure.py 和 soak.py 默认用两个解码线程，`--decode-threads 0` 恢复自动线程数。长录像优先用 measure.py。audit.py、渲染器和性能报告汇总阶段会把测量记录读入内存。
+- `measure.py --team all|B|R` 过滤识别输出。网页红蓝按钮按片段筛选。`--label B7` 只在推理结束后计数，不能用来限制预测类别。
 - 默认按源帧率取最接近 30 fps 的整数步长。`--fps 120` 可对不超过 120 fps 的输入逐帧处理。导出播放速率和推理速度是两项独立指标。
 - 对有固定画中画的输入可加 `--ignore-pip` 屏蔽右上角宽 34%、高 57% 的区域。它不会消除主画面的烧录线条。正式评测请用干净原片。
 - 输出角点相对于原片，依次左上、左下、右下、右上。函数 tongji_order 转成同济 2025 Armor.points 的左上、右上、右下、左下。未假定新装甲板的实际尺寸。
-- 原始检测按帧独立输出。执行 `python vote.py results/input_wide.json` 可单独生成编号投票版本。只有同色框连续两帧编号一致、与当前帧对应唯一且外接框 IoU 至少 0.4 时才改变当前编号。原编号保存在 raw_label，score 仍为原模型的分数。该选项可能使真实换号延后一帧，断帧立即清空，无历史补框。
+- 原始检测按帧独立输出。执行 `python vote.py results/input_adaptive.json` 可单独生成编号投票版本。只有同色框连续两帧编号一致、与当前帧对应唯一且外接框 IoU 至少 0.4 时才改变当前编号。原编号保存在 raw_label，score 仍为原模型的分数。该选项可能使真实换号延后一帧，断帧立即清空，无历史补框。
 - `side` 对应哨兵侧板权重。`wide` 在内存中将输入改为 640×384，并按步长 4 同步裁减坐标网格。16∶9 输入保留同样的有效像素。对更窄或竖屏素材优先用 side，wide 会缩小有效内容。
 
 ## 评测与仿真
@@ -67,6 +85,7 @@ python render.py input.mp4 results/input_wide.json results/input.mp4 --title "�
 ```powershell
 python bench.py
 python compare.py
+python official.py clips 11 70
 python simulate.py clips --models wide
 python vote.py results/simulation_wide.json
 python sim_video.py clips

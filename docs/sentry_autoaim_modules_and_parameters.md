@@ -1,10 +1,10 @@
 # 哨兵上位机自瞄：模块职责、参数与协同说明
 
-> 适用入口：`./build/auto_aim_debug_mpc configs/standard3.yaml`
->
-> 当前本地基线：`fix/upper-radius-github`，提交 `83774b8`
->
-> 本文只说明当前上位机实现；下位机协议和执行安全必须单独核对。
+[返回分支首页](../readme.md) · [仿真目录](../sim/README.md) · [RM 2027 离线回放](../sim/armor27/README.md)
+
+本文对应 `fix/sentry-tracking-prediction` 的 C++ 工程，重点说明 [auto_aim_debug_mpc.cpp](../src/debug/auto_aim_debug_mpc.cpp) 和 [standard3.yaml](../configs/standard3.yaml)。其他入口和配置可能不同。
+
+文档最初基于 `83774b8`，后续更新至 `dd7b13f`。核对当前参数时以所选入口实际加载的配置为准。下位机协议和执行安全需要单独核对。
 
 ## 1. 一句话理解整个系统
 
@@ -31,8 +31,8 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/auto_aim_debug_mpc.cpp` | 当前调试/主自瞄入口；创建相机、云台、检测、解算、跟踪、规划、搜索模块；组织线程、门控、曲线输出 |
-| `src/standard_mpc.cpp` | 正式模式入口；额外包含能量机关/录制逻辑，自瞄部分复用 `Planner` |
+| `src/debug/auto_aim_debug_mpc.cpp` | 当前调试/主自瞄入口；创建相机、云台、检测、解算、跟踪、规划、搜索模块；组织线程、门控、曲线输出 |
+| `src/standard/standard_mpc.cpp` | 正式模式入口；额外包含能量机关/录制逻辑，自瞄部分复用 `Planner` |
 
 ### 2.2 线程和队列
 

@@ -1,15 +1,32 @@
+# Local editor and workstation files
 .vscode/
 .github/
+.DS_Store
+Thumbs.db
+watchdog.sh
+
+# CMake builds and local presets
 build/
+cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Camera SDK output, logs and recordings
 Camera/
+MvSdkLog/
 logs/
 assets/img_with_q/
+imgs/
+testvideos/
 records/
 records_auto_buff_big/
 records_new/
-imgs/
-MvSdkLog/
-testvideos/
-watchdog.sh
 records_24/
 records_25/

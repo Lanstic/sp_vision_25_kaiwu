@@ -1,0 +1,2 @@
+# Resolve local imports the same way from this directory and the repository root.
+src = ["."]
