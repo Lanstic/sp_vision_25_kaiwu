@@ -1,0 +1,21 @@
+# 新版点阵装甲板，仅供离线检测。角点为发光边框中心线交点。
+# 沿用 YOLOV5 的 22 列接口。旧灯条精修与旧 PnP 尺寸不适用。
+yolo_name: yolov5
+yolov5_model_path: assets/armor_2027_side.xml
+device: CPU
+min_confidence: 0.7
+use_traditional: false
+use_roi: false
+roi: {x: 0, y: 0, width: -1, height: -1}
+
+# YOLOV5 构造时也会初始化传统检测器。
+classify_model: assets/tiny_resnet.onnx
+threshold: 150
+max_angle_error: 45
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25
