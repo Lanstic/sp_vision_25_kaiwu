@@ -94,12 +94,17 @@ Plan Planner::plan(Target target, double bullet_speed)
     return {false};
   }
 
-  // 超高速小陀螺打中心（|w| > 5.6 rad/s）：
-  // 中低速 (<=5.6 rad/s) 用双轴多板 Preview-MPC + Hybrid AccFF 连续追板；
+  // 超高速小陀螺打中心（6.2 rad/s 进入 / 5.4 rad/s 退出迟滞）：
+  // 中低速用双轴多板 Preview-MPC + Hybrid AccFF 连续追板；
   // 仅当超高速旋转云台物理追不上时，切到 Yaw 锁旋转中心（带平移角速度前馈）+ Pitch 同步双层错落高度的相位点射。
   const auto pred_state = predicted.ekf_x();
   const double pred_w = pred_state[7];
-  if (std::abs(pred_w) > 5.6) {
+  if (!in_anti_spin_ && std::abs(pred_w) > 6.2) {
+    in_anti_spin_ = true;
+  } else if (in_anti_spin_ && std::abs(pred_w) < 5.4) {
+    in_anti_spin_ = false;
+  }
+  if (in_anti_spin_) {
     const double xc = pred_state[0];
     const double yc = pred_state[2];
     const double vx = pred_state[1];
@@ -170,7 +175,9 @@ Plan Planner::plan(Target target, double bullet_speed)
       plan.pitch = static_cast<float>(pitch_solver_->work->x(0, HALF_HORIZON));
       plan.pitch_vel = static_cast<float>(pitch_solver_->work->x(1, HALF_HORIZON));
       plan.pitch_acc = static_cast<float>(pitch_solver_->work->u(0, HALF_HORIZON));
-      plan.fire = auto_fire_ && (min_front_rel < 12.0 / 57.3);
+      plan.fire = auto_fire_ && (min_front_rel < 10.0 / 57.3);
+      plan.mpc_ref_err = 0.0F;
+      plan.in_anti_spin = true;
       return plan;
     }
 
@@ -192,7 +199,9 @@ Plan Planner::plan(Target target, double bullet_speed)
       plan.pitch = static_cast<float>(center_pitch);
       plan.pitch_vel = 0.0F;
       plan.pitch_acc = 0.0F;
-      plan.fire = auto_fire_ && (pred_armor_rel < 12.0 / 57.3);
+      plan.fire = auto_fire_ && (pred_armor_rel < 10.0 / 57.3);
+      plan.mpc_ref_err = 0.0F;
+      plan.in_anti_spin = true;
       return plan;
     }
   }
@@ -255,6 +264,13 @@ Plan Planner::plan(Target target, double bullet_speed)
       yaw_solver_->work->x(0, HALF_HORIZON + SHOOT_LOOKAHEAD),
     traj(2, HALF_HORIZON + SHOOT_LOOKAHEAD) -
       pitch_solver_->work->x(0, HALF_HORIZON + SHOOT_LOOKAHEAD));
+  const double yaw_mpc_err = std::max(
+    std::abs(tools::limit_rad(traj(0, HALF_HORIZON) - yaw_solver_->work->x(0, HALF_HORIZON))),
+    std::abs(tools::limit_rad(
+      traj(0, HALF_HORIZON + SHOOT_LOOKAHEAD) -
+      yaw_solver_->work->x(0, HALF_HORIZON + SHOOT_LOOKAHEAD))));
+  plan.mpc_ref_err = static_cast<float>(yaw_mpc_err);
+  plan.in_anti_spin = false;
   plan.fire =
     auto_fire_ &&
     pred_armor_rel < MAX_FIRE_ARMOR_ANGLE &&
@@ -266,6 +282,7 @@ Plan Planner::plan(std::optional<Target> target, double bullet_speed)
 {
   if (!target.has_value()) {
     locked_armor_id_ = -1;
+    in_anti_spin_ = false;
     return {false};
   }
 

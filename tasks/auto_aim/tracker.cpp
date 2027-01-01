@@ -35,10 +35,11 @@ std::list<Target> Tracker::track(
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
 
-  // 时间间隔过长，说明可能发生了相机离线
-  if (state_ != "lost" && dt > 0.1) {
+  // 时间间隔过长，说明可能发生了相机离线（放宽至 0.25s 避免低帧率单帧丢帧清空 EKF）
+  if (state_ != "lost" && dt > 0.25) {
     tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
     state_ = "lost";
+    reacquire_grace_frames_ = 0;
   }
   // 过滤掉非我方装甲板
   armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
@@ -109,10 +110,11 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
 
-  // 时间间隔过长，说明可能发生了相机离线
-  if (state_ != "lost" && dt > 0.1) {
+  // 时间间隔过长，说明可能发生了相机离线（放宽至 0.25s 避免低帧率单帧丢帧清空 EKF）
+  if (state_ != "lost" && dt > 0.25) {
     tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
     state_ = "lost";
+    reacquire_grace_frames_ = 0;
   }
 
   // 优先选择靠近图像中心的装甲板
@@ -215,6 +217,7 @@ void Tracker::state_machine(bool found)
 
   else if (state_ == "temp_lost") {
     if (found) {
+      if (temp_lost_count_ >= 4) reacquire_grace_frames_ = 3;
       state_ = "tracking";
     } else {
       temp_lost_count_++;
@@ -237,6 +240,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   solver_.solve(armor);
   close_outlier_streak_ = 0;
   far_outlier_streak_ = 0;
+  reacquire_grace_frames_ = 0;
 
   // 根据兵种优化初始化参数
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -259,9 +263,8 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   }
 
   else {
-    // 保持 P0_l=0.0035 (σ≈6cm) 防实弹近缩帧拉爆长短轴；收紧 P0_h=0.0012 (σ≈3.5cm)
-    // 兼顾真实 5cm 错层车收敛，同时抑制平底旋转靶手转晃动引发 ±2.5cm 假高度差导致擦底脱靶。
-    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.0035, 0.0012}};
+    // 放宽 P0_l=0.010 (σ≈10cm) 兼顾实车真矩形靶 [0.232, 0.325] (差值 9.3cm) 快速收敛
+    Eigen::VectorXd P0_dig{{1, 9, 1, 9, 1, 4, 0.4, 100, 0.02, 0.010, 0.0012}};
     target_ = Target(armor, t, 0.25, 4, P0_dig);
   }
 
@@ -270,7 +273,9 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
 
 bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t)
 {
+  target_.set_occlusion_boost(state_ == "temp_lost" && temp_lost_count_ >= 4);
   target_.predict(t);
+  target_.set_occlusion_boost(false);
 
   int found_count = 0;
   double min_x = 1e10;  // 画面最左侧
@@ -287,9 +292,10 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   int far_rejected_count = 0;
   const auto x_pred = target_.ekf_x();
   const double pred_d = std::hypot(x_pred[0], x_pred[2], x_pred[4]);
-  const double pred_r_avg = std::clamp(x_pred[8] + 0.5 * x_pred[9], 0.19, 0.34);
+  const double pred_r_avg = std::clamp(x_pred[8] + 0.5 * x_pred[9], 0.19, 0.38);
   const double pred_front_d = std::max(0.4, pred_d - pred_r_avg);
   const bool check_depth_outlier = (state_ == "tracking" || state_ == "temp_lost") && pred_d > 0.5;
+  const bool skip_soft_far = (reacquire_grace_frames_ > 0);
 
   for (auto & armor : armors) {
     if (
@@ -303,17 +309,17 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
     if (check_depth_outlier) {
       const double obs_d = armor.ypd_in_world[2];
       const double d_over = obs_d - pred_d;
-      const double d_err = std::abs(d_over);
       const double center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
       const double obs_face_err = std::abs(tools::limit_rad(armor.ypr_in_world[0] - center_yaw));
+      const double d_armor_err = std::abs(obs_d - (pred_d - pred_r_avg * std::cos(obs_face_err)));
       // 实弹/斜视缩小框会持续产生 +0.35~+1.7m 的偏远 PnP 跳变并伴随板面角镜像翻转：
-      // 极端偏远(>22%/0.75m)直接硬拒；中度偏远(>10%/0.30m)连续拦截最多 6 帧(~0.2s)，既彻底切断
-      // ekf_d 单向拉远棘轮，又不饿死真实后退目标；正面近距板(|face|<=25°)永不误杀。
+      // 极端偏远(>22%/0.75m)直接硬拒；中度偏远(>10%/0.30m)连续拦截最多 6 帧(~0.2s)，遮挡重捕后 3 帧跳过 soft_far；
+      // 斜视异常改为对比预测板面距离 pred_d - r_avg*cos(face)，避免死板 Gap 后误拒合法大斜角来板。
       const bool hard_far = d_over > std::max(0.75, 0.22 * pred_d);
       const bool soft_far =
-        (state_ == "tracking") && (d_over > std::max(0.30, 0.10 * pred_d)) &&
+        (!skip_soft_far) && (state_ == "tracking") && (d_over > std::max(0.30, 0.10 * pred_d)) &&
         (far_outlier_streak_ < 6);
-      const bool oblique_outlier = (obs_face_err > 48.0 / 57.3 && d_err > 0.28);
+      const bool oblique_outlier = (obs_face_err > 50.0 / 57.3 && d_armor_err > 0.38);
       const bool close_outlier = (state_ == "tracking") && (obs_face_err > 25.0 / 57.3) &&
                                  (obs_d < pred_front_d - std::max(0.85, 0.28 * pred_front_d)) &&
                                  (close_outlier_streak_ < 2);
@@ -335,6 +341,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   if (updated_count > 0) {
     close_outlier_streak_ = 0;
     far_outlier_streak_ = 0;
+    if (reacquire_grace_frames_ > 0) reacquire_grace_frames_--;
   } else {
     if (close_rejected_count > 0) close_outlier_streak_++;
     if (far_rejected_count > 0) far_outlier_streak_++;

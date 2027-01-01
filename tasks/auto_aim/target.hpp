@@ -49,6 +49,9 @@ public:
 
   bool checkinit();
 
+  void set_occlusion_boost(bool enable) { occlusion_boost_ = enable; }
+  int update_count() const { return update_count_; }
+
 private:
   int armor_num_;
   int switch_count_;
@@ -59,6 +62,20 @@ private:
 
   tools::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;
+
+  struct ObsHistEntry
+  {
+    std::chrono::steady_clock::time_point stamp;
+    double az;
+    double d;
+    bool d_ok = false;
+  };
+  std::vector<ObsHistEntry> obs_hist_;
+  std::chrono::steady_clock::time_point move_hold_until_{};
+  bool has_move_hold_ = false;
+  double ema_az_abs_ = 0.0;
+  int outpost_bad_streak_ = 0;
+  bool occlusion_boost_ = false;
 
   void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
 

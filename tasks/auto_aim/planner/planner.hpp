@@ -18,16 +18,18 @@ using Trajectory = Eigen::Matrix<double, 4, HORIZON>;  // yaw, yaw_vel, pitch, p
 
 struct Plan
 {
-  bool control;
-  bool fire;
-  float target_yaw;
-  float target_pitch;
-  float yaw;
-  float yaw_vel;
-  float yaw_acc;
-  float pitch;
-  float pitch_vel;
-  float pitch_acc;
+  bool control = false;
+  bool fire = false;
+  float target_yaw = 0.0F;
+  float target_pitch = 0.0F;
+  float yaw = 0.0F;
+  float yaw_vel = 0.0F;
+  float yaw_acc = 0.0F;
+  float pitch = 0.0F;
+  float pitch_vel = 0.0F;
+  float pitch_acc = 0.0F;
+  float mpc_ref_err = 0.0F;
+  bool in_anti_spin = false;
 };
 
 class Planner
@@ -52,6 +54,7 @@ private:
   double prediction_angular_deadband_;
   double prediction_angular_full_speed_;
   int locked_armor_id_ = -1;
+  bool in_anti_spin_ = false;
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;

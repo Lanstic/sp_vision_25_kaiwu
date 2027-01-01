@@ -245,7 +245,14 @@ int main(int argc, char * argv[])
     cfg_yaml["camera_muzzle_vertical_offset_m"]
       ? cfg_yaml["camera_muzzle_vertical_offset_m"].as<double>()
       : 0.0;
+  const double low_delay_s =
+    cfg_yaml["low_speed_delay_time"] ? cfg_yaml["low_speed_delay_time"].as<double>() : 0.028;
+  const double high_delay_s =
+    cfg_yaml["high_speed_delay_time"] ? cfg_yaml["high_speed_delay_time"].as<double>() : 0.028;
+  const double decision_speed_cfg =
+    cfg_yaml["decision_speed"] ? cfg_yaml["decision_speed"].as<double>() : 7.0;
   constexpr double TRIGGER_DELAY_S = 0.045; // 开火门限前瞻补偿（round28 实测 0.060s 略偏早，收回到 0.045s 对齐正心）
+  constexpr double ANTI_SPIN_LEAD_S = 0.168; // 超高速反陀螺前瞻对齐实测首弹供弹延迟 (~168ms)
 
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
@@ -289,6 +296,8 @@ int main(int argc, char * argv[])
     bool burst_done = false;
     bool logged_spinup = false;
     bool logged_firing = false;
+    int as_latch_rem_ms = 0;
+    auto as_cooldown_until = t0 - 10s;
 
     while (!quit) {
       auto target = target_queue.front();
@@ -324,8 +333,10 @@ int main(int argc, char * argv[])
       if (plan.control && target.has_value()) {
         const double v_bullet = (gs.bullet_speed >= 10.0 && gs.bullet_speed <= 25.0) ? gs.bullet_speed : 16.0;
         const auto now_tp = std::chrono::steady_clock::now();
+        const bool is_anti_spin = plan.in_anti_spin;
+        const double lead_trig_s = is_anti_spin ? ANTI_SPIN_LEAD_S : TRIGGER_DELAY_S;
         auto_aim::Target hit_t = *target;
-        hit_t.predict(now_tp + std::chrono::microseconds(static_cast<int>(TRIGGER_DELAY_S * 1e6)));
+        hit_t.predict(now_tp + std::chrono::microseconds(static_cast<int>(lead_trig_s * 1e6)));
         const auto st0 = hit_t.ekf_x();
         const double r_max0 = std::clamp(std::max(st0[8], st0[8] + st0[9]), 0.14, 0.38);
         const double dist0 = std::max(0.3, std::hypot(st0[0], st0[2]) - r_max0);
@@ -377,11 +388,21 @@ int main(int argc, char * argv[])
           }
         }
         has_best_hit = has_best_hit && has_vis_hit;
-        const bool is_anti_spin = (std::abs(st_hit[7]) > 5.6);
-        const double center_yaw_err = std::abs(tools::limit_rad(plan.target_yaw - gs.yaw));
-        const double center_pitch_err = std::abs(plan.target_pitch - gs.pitch);
+        const double plan_delay_s =
+          (std::abs(target->ekf_x()[7]) > decision_speed_cfg) ? high_delay_s : low_delay_s;
+        const double gy_plan = tools::limit_rad(
+          gs.yaw + std::clamp(static_cast<double>(gs.yaw_vel), -6.0, 6.0) * plan_delay_s);
+        const double gp_plan =
+          gs.pitch + std::clamp(static_cast<double>(gs.pitch_vel), -6.0, 6.0) * plan_delay_s;
+        const double center_yaw_err = is_anti_spin
+                                        ? std::abs(tools::limit_rad(plan.target_yaw - gy_plan))
+                                        : std::abs(tools::limit_rad(plan.target_yaw - gs.yaw));
+        const double center_pitch_err = is_anti_spin
+                                          ? std::abs(plan.target_pitch - gp_plan)
+                                          : std::abs(plan.target_pitch - gs.pitch);
         if (is_anti_spin) {
-          // 超高速小陀螺打中心模式 (>5.6 rad/s)：Yaw 稳锁旋转中心 + Pitch 同步高低错层 + ±12° 相位点射
+          // 超高速小陀螺打中心模式 (6.2/5.4 rad/s 迟滞)：Yaw 稳锁旋转中心 + Pitch 同步高低错层
+          // + 168ms 供弹延迟前瞻 + ±10° 相位门限 + 锁存 50ms 单发脉冲 / 145ms 清膛冷却
           hit_yaw_err = center_yaw_err;
           hit_pitch_err = center_pitch_err;
           double min_front_rel = 99.0;
@@ -389,11 +410,27 @@ int main(int argc, char * argv[])
             const double ar = std::abs(tools::limit_rad(xyza[3] - center_yaw_hit));
             if (ar < min_front_rel) min_front_rel = ar;
           }
-          aim_on_ok = (!latest_blind_locked.load()) &&
-                      (min_front_rel < 12.0 / 57.3) &&
-                      (center_yaw_err < 1.3 / 57.3) && (center_pitch_err < 1.2 / 57.3);
+          const bool raw_as_ok = (!latest_blind_locked.load()) &&
+                                 (min_front_rel < 10.0 / 57.3) &&
+                                 (center_yaw_err < 1.3 / 57.3) &&
+                                 (center_pitch_err < 1.2 / 57.3);
+          if (as_latch_rem_ms > 0) {
+            aim_on_ok = !latest_blind_locked.load();
+            as_latch_rem_ms -= 10;
+            if (as_latch_rem_ms <= 0) {
+              as_cooldown_until = now_tp + 145ms;
+            }
+          } else if (now_tp < as_cooldown_until) {
+            aim_on_ok = false;
+          } else if (raw_as_ok) {
+            aim_on_ok = true;
+            as_latch_rem_ms = 40;
+          } else {
+            aim_on_ok = false;
+          }
         } else {
-          // 静止与中高速追板模式 (<=5.6 rad/s)：双轴 Preview-MPC + Hybrid AccFF 跟板 + 避全向轮开火窗口
+          as_latch_rem_ms = 0;
+          // 静止与中高速追板模式：双轴 Preview-MPC + Hybrid AccFF 跟板 + 避全向轮开火窗口
           bool pre_switch_ok = true;
           const double w_now = st_hit[7];
           if (std::abs(w_now) > 1.2) {
@@ -415,16 +452,19 @@ int main(int argc, char * argv[])
                             (impact_signed < imp_max_deg / 57.3);
           }
           const bool slew_settled =
-            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 24.0 / 57.3) &&
-            (center_yaw_err < 1.25 / 57.3);
+            (std::abs(static_cast<double>(gs.yaw_vel) - plan.yaw_vel) < 20.0 / 57.3) &&
+            (center_yaw_err < 1.05 / 57.3);
+          const bool mpc_ok = (plan.mpc_ref_err < 1.1 / 57.3);
           const bool raw_aim_ok = (!latest_blind_locked.load()) && has_best_hit && pre_switch_ok &&
-                                  slew_settled && (hit_yaw_err < 2.0 / 57.3) &&
+                                  slew_settled && mpc_ok && (hit_yaw_err < 2.0 / 57.3) &&
                                   (hit_pitch_err < 2.0 / 57.3);
           // 20ms (2 tick) 稳态消抖：滤除换板瞬间 0~10ms 瞬态毛刺点射
           static int aim_ok_streak = 0;
           aim_ok_streak = raw_aim_ok ? std::min(aim_ok_streak + 1, 10) : 0;
           aim_on_ok = (aim_ok_streak >= 2);
         }
+      } else {
+        as_latch_rem_ms = 0;
       }
       {
         std::lock_guard<std::mutex> lk(hit_vis_mutex);
@@ -767,14 +807,22 @@ int main(int argc, char * argv[])
       target_queue.push(std::nullopt);
 
     // 丢板盲扫迟滞保护：允许 1~3 帧弹丸飞过瞬时遮挡不停火；连续 >=4 帧无有效装甲板观测则锁火，
-    // 等重新看到有效观测连续 2 帧（让 EKF 拉正中心）后再恢复开火。
+    // 稳态旋转且缺口 <=14 帧时 1 帧即可恢复开火，其余情形等连续 2 帧有效观测后再恢复。
     static int lost_streak = 0;
     static int seen_streak = 0;
+    static int last_gap_len = 0;
     const bool valid_obs = (!targets.empty()) && (tracker.state() == "tracking");
     if (valid_obs) {
+      if (lost_streak > 0) last_gap_len = lost_streak;
+      int need_seen = 2;
+      if (
+        targets.front().update_count() > 15 && std::abs(targets.front().ekf_x()[7]) > 1.2 &&
+        last_gap_len <= 14) {
+        need_seen = 1;
+      }
       lost_streak = 0;
       seen_streak++;
-      if (seen_streak >= 2) latest_blind_locked = false;
+      if (seen_streak >= need_seen) latest_blind_locked = false;
     } else {
       seen_streak = 0;
       lost_streak++;

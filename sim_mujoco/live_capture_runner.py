@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-JETSON_HOST = "10.118.198.55"
+JETSON_HOST = os.environ.get("JETSON_HOST", "192.168.123.50")
 JETSON_USER = "paimiomio"
 JETSON_PASS = "062858"
 JETSON_ROOT = "/home/paimiomio/sp_vision_25_kaiwu_main"
@@ -335,6 +335,7 @@ def main() -> int:
     ap.add_argument("--burst-ms", type=int, default=0, help="Burst duration in ms (0=continuous gate)")
     ap.add_argument("--init-pitch", type=float, default=999.0, help="Initial pitch hold in rad (999=disabled)")
     ap.add_argument("--no-control", action="store_true", help="Read-only vision/telemetry (no gimbal commands)")
+    ap.add_argument("--plot-host", default="", help="Optional PlotJuggler UDP target IP")
     ap.add_argument("--target-note", default="", help="Scenario note saved in meta.json for Real2Sim")
     args = ap.parse_args()
 
@@ -386,6 +387,8 @@ def main() -> int:
                 cmd_parts.append(f"--burst-ms={args.burst_ms}")
         if args.init_pitch < 100.0:
             cmd_parts.append(f"--init-pitch={args.init_pitch:.3f}")
+        if args.plot_host:
+            cmd_parts.append(f"--plot-host={args.plot_host}")
 
         full_cmd = " ".join(cmd_parts) + f" > {remote_log} 2>&1; echo EXIT_CODE=$?"
         print(f"\n=== [2/3] Running Capture ({args.duration:.1f}s, allow_fire={args.allow_fire}) ===")

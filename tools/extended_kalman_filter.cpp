@@ -62,9 +62,9 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   double nis = residual.transpose() * S.inverse() * residual;
   double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
 
-  // 卡方检验阈值（自由度=4，原 0.711 为下 5% 分位过严，收紧 Q 后在 3.8m 易误触发 Bad Converge 硬复位；
-  // 提高至 2.5，既保留严重发散保护，又避免连发中途误清零 EKF）
-  constexpr double nis_threshold = 2.5;
+  // 卡方检验阈值（自由度=4：抬升至 8.5 ≈ chi2(4) 92.5% 分位，防止目标机动时误触发 Bad Converge 硬复位，
+  // 同时保留严重发散保护）
+  constexpr double nis_threshold = 8.5;
   constexpr double nees_threshold = 2.5;
 
   if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
