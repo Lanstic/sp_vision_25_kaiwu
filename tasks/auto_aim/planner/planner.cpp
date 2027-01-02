@@ -371,10 +371,10 @@ int Planner::select_horizon_armor_id(const Target & target, int prev_id) const
 
   if (std::abs(w) > 1.0 && armors.size() >= 2) {
     const double dir = (w > 0.0) ? 1.0 : -1.0;
-    // 直接按“真实命中时刻 (t_hit)”的板面离场角切板（20°/26°）：
+    // 直接按“真实命中时刻 (t_hit)”的板面离场角切板（26°）：
     // 1) 上位机开火窗在命中角 ~-20° 即停拨（余弹全部落在 -28°~+4° 进场与正心面，0% 离场落点）；
-    // 2) 云台继续稳锁至命中角 +20°/26° 再回扫切入下一块进场板（-70°），给足 ~170ms 余弹清膛裕量且回扫幅值更小。
-    const double leave_angle = (std::abs(w) < 3.8 ? 20.0 : 26.0) / 57.3;
+    // 2) 云台继续稳锁至命中角 +26° 再回扫切入下一块进场板（-64°），给足 ~210ms+ 余弹清膛裕量，彻底杜绝回扫中途甩弹。
+    const double leave_angle = 26.0 / 57.3;
     int cur_id = (prev_id >= 0 && prev_id < static_cast<int>(armors.size())) ? prev_id : best_id;
     const double locked_signed = armor_rel(cur_id) * dir;
     if (locked_signed > leave_angle || std::abs(locked_signed) > 80.0 / 57.3) {

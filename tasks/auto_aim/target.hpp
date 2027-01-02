@@ -76,8 +76,18 @@ private:
   double ema_az_abs_ = 0.0;
   int outpost_bad_streak_ = 0;
   bool occlusion_boost_ = false;
+  // 2D 前板方位角速度符号反转破锁（打破四重对称转子突变反转/启转异号频闪锁死）
+  std::chrono::steady_clock::time_point rev_prev_t_{};
+  bool has_rev_prev_ = false;
+  double rev_prev_daz_ = 0.0;
+  double rev_ema_lat_vel_ = 0.0;
+  int rev_opp_streak_ = 0;
+  std::chrono::steady_clock::time_point rev_cooldown_until_{};
+  bool has_rev_cooldown_ = false;
+  int rev_angle_unlock_rem_ = 0;
 
-  void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
+  void update_ypda(
+    const Armor & armor, int id, double obs_yaw_use, double angle_var_mult);  // yaw pitch distance angle
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;

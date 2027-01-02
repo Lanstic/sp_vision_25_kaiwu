@@ -113,11 +113,11 @@ void Target::predict(double dt)
     v2 = (update_count_ < 30) ? 4.0 : 0.2;   // 前30帧放宽角加速度便于稳锁正负号，收敛后压紧
   } else {
     // 适配 Jetson CPU ~28 FPS (dt≈0.036s)：
-    // 稳态旋转期间默认保持 v1=2.0 防假中心横移；仅当纯 2D 方位角静止圆锥检测器确认持续平移时
-    // 才触发 move_hold_until_ 将 v1 抬至 68.0（穿过 vy=0 换向点不关闭）。
-    v1 = (std::abs(ekf_.x[7]) > 0.8) ? 2.0 : 8.0;
-    v_z = 0.5;
-    v2 = (update_count_ > 20 && std::abs(ekf_.x[7]) > 1.5) ? 8.0 : 35.0;
+    // 稳态定点旋转期间收紧过程噪声 (v1=0.65, v_z=0.20, v2=4.8)，显著压低中心/高度/角速度抖动、提升靶心率；
+    // 突变反转由 2D 前板方位角速度符号破锁 0.15s 极速接管；纯 2D 静止圆锥检测到真实横移时立即将 v1 抬至 68.0。
+    v1 = (std::abs(ekf_.x[7]) > 0.8) ? 0.65 : 8.0;
+    v_z = 0.20;
+    v2 = (update_count_ > 20 && std::abs(ekf_.x[7]) > 1.5) ? 4.8 : 35.0;
     if (update_count_ > 6) {
       if (has_move_hold_ && (t_ < move_hold_until_)) {
         v1 = 68.0;
@@ -218,6 +218,103 @@ void Target::update(const Armor & armor)
   const double ang_cap = (name == ArmorName::outpost) ? 1.15 : 0.65;
   const bool use_2d_huber = (update_count_ >= init_blend_cnt);
 
+  // 2D 前板方位角速度符号反转破锁（不依赖易翻转的 obs_yaw）：
+  // 定点旋转凸转子的正面唯一可见板 (|lat_m| < 0.16m) 必满足 dy_front/dt = -r*cos(face)*w，
+  // 即 sign(d(daz_front)/dt) == -sign(w)。连续 4 帧出现相反方向稳定横移即刻破除四重对称异号频闪锁死。
+  if (
+    convergened() && name != ArmorName::outpost && name != ArmorName::base && armor_num_ >= 3 &&
+    update_count_ >= 12 && (!has_rev_cooldown_ || t_ >= rev_cooldown_until_)) {
+    const double daz_f = tools::limit_rad(armor.ypd_in_world[0] - center_yaw_pred);
+    const double lat_f_m = std::abs(daz_f) * pred_d_c;
+    const double vlin_e = std::hypot(ekf_.x[1], ekf_.x[3]);
+    const bool stat_spin =
+      (std::abs(ekf_.x[7]) > 1.0) && (vlin_e < 0.45) &&
+      !(has_move_hold_ && (t_ < move_hold_until_));
+    if (!stat_spin) {
+      rev_opp_streak_ = 0;
+      rev_ema_lat_vel_ = 0.0;
+      has_rev_prev_ = false;
+    } else if (lat_f_m < 0.160) {
+      const double dt_r = has_rev_prev_ ? tools::delta_time(t_, rev_prev_t_) : -1.0;
+      if (has_rev_prev_ && dt_r >= 0.018 && dt_r <= 0.11) {
+        const double step_lat = tools::limit_rad(daz_f - rev_prev_daz_) * pred_d_c;
+        if (std::abs(step_lat) < 0.11) {
+          const double lat_vel = step_lat / dt_r;
+          if (lat_vel * (-ekf_.x[7]) < 0.0 && std::abs(lat_vel) > 0.14) {
+            rev_opp_streak_++;
+            rev_ema_lat_vel_ =
+              (rev_opp_streak_ == 1) ? lat_vel : (0.55 * rev_ema_lat_vel_ + 0.45 * lat_vel);
+          } else if (lat_vel * (-ekf_.x[7]) > 0.0 && std::abs(lat_vel) > 0.08) {
+            rev_opp_streak_ = 0;
+            rev_ema_lat_vel_ = 0.0;
+          }
+          if (
+            rev_opp_streak_ >= 4 && std::abs(rev_ema_lat_vel_) > 0.24 &&
+            rev_ema_lat_vel_ * (-ekf_.x[7]) < 0.0) {
+            const double r_est_rev = std::clamp(ekf_.x[8] + 0.5 * ekf_.x[9], 0.17, 0.34);
+            const double w_est_2d = std::clamp(-rev_ema_lat_vel_ / r_est_rev, -10.0, 10.0);
+            const double sgn_new = (ekf_.x[7] > 0.0) ? -1.0 : 1.0;
+            ekf_.x[7] = sgn_new * std::clamp(std::abs(w_est_2d), 1.2, 10.0);
+            ekf_.P(6, 6) = std::max(ekf_.P(6, 6), 0.60);
+            ekf_.P(7, 7) = std::max(ekf_.P(7, 7), 30.0);
+            rev_opp_streak_ = 0;
+            rev_ema_lat_vel_ = 0.0;
+            rev_cooldown_until_ = t_ + std::chrono::milliseconds(450);
+            has_rev_cooldown_ = true;
+            rev_angle_unlock_rem_ = 5;
+          }
+        } else {
+          rev_opp_streak_ = 0;
+          rev_ema_lat_vel_ = 0.0;
+        }
+        rev_prev_t_ = t_;
+        rev_prev_daz_ = daz_f;
+      } else if (!has_rev_prev_ || dt_r > 0.11 || dt_r < -0.5) {
+        rev_prev_t_ = t_;
+        rev_prev_daz_ = daz_f;
+        has_rev_prev_ = true;
+        if (dt_r > 0.25 || dt_r < -0.5) {
+          rev_opp_streak_ = 0;
+          rev_ema_lat_vel_ = 0.0;
+        }
+      }
+    }
+  }
+
+  // 3D 凸包刚体抗镜像翻转保护（不依赖 ekf_a/ekf_w，防止 round37/v45 盲区前连续镜像翻转导致跨板误匹配与 v31 频闪）：
+  // 任意凸转子装甲板位于旋转中心左侧 (daz > 0) 时法向必偏左 (face < 0)，位于右侧 (daz < 0) 时法向必偏右 (face > 0)。
+  double obs_yaw_use = armor.ypr_in_world[0];
+  double convex_ang_var_mult = 1.0;
+  bool convex_double_flip = false;
+  const bool seen_multi =
+    (seen_armor_ids_ != 0U) && ((seen_armor_ids_ & (seen_armor_ids_ - 1U)) != 0U);
+  if (
+    convergened() && armor_num_ >= 3 && name != ArmorName::outpost && name != ArmorName::base &&
+    seen_multi && update_count_ >= 12) {
+    const double daz_c = tools::limit_rad(armor.ypd_in_world[0] - center_yaw_pred);
+    const double lat_m = std::abs(daz_c) * pred_d_c;
+    const double r_hi = std::clamp(std::max(ekf_.x[8], ekf_.x[8] + ekf_.x[9]), 0.24, 0.38);
+    const double vlin_ekf = std::hypot(ekf_.x[1], ekf_.x[3]);
+    const bool vel_ok = (vlin_ekf < 0.50) && !(has_move_hold_ && (t_ < move_hold_until_));
+    if (vel_ok && lat_m > 0.068 && std::abs(daz_c) > 0.015 && lat_m < r_hi * 1.30) {
+      const double face_opt = tools::limit_rad(obs_yaw_use - center_yaw_pred);
+      if (daz_c * face_opt > 0.0 && std::abs(face_opt) > 18.0 / 57.3) {
+        const double face_raw = tools::limit_rad(armor.yaw_raw - center_yaw_pred);
+        const bool raw_valid = std::isfinite(armor.yaw_raw) && (daz_c * face_raw < 0.0) &&
+                               (std::abs(face_raw) > 8.0 / 57.3) &&
+                               (std::abs(face_raw) < 78.0 / 57.3) &&
+                               (std::abs(tools::limit_rad(obs_yaw_use - armor.yaw_raw)) > 25.0 / 57.3);
+        if (raw_valid) {
+          obs_yaw_use = armor.yaw_raw;
+          convex_ang_var_mult = 1.5;
+        } else if (ema_az_abs_ < 0.012) {
+          convex_double_flip = true;
+          convex_ang_var_mult = 20.0;
+        }
+      }
+    }
+  }
+
   // 取前3个distance最小的装甲板
   int search_count = std::min(3, static_cast<int>(xyza_i_list.size()));
   for (int i = 0; i < search_count; i++) {
@@ -229,12 +326,14 @@ void Target::update(const Armor & armor)
       const double az_e = std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0])) / az_sig;
       const double el_e = std::abs(tools::limit_rad(armor.ypd_in_world[1] - ypd[1])) / 0.025;
       const double ang_e =
-        std::min(std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])), ang_cap) / 0.45;
+        convex_double_flip
+          ? 0.0
+          : (std::min(std::abs(tools::limit_rad(obs_yaw_use - xyza[3])), ang_cap) / 0.45);
       const double face_pen =
         (std::abs(tools::limit_rad(xyza[3] - center_yaw_pred)) > 1.35) ? 5.0 : 0.0;
       angle_error = az_e + 0.5 * el_e + ang_e + face_pen;
     } else {
-      angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
+      angle_error = std::abs(tools::limit_rad(obs_yaw_use - xyza[3])) +
                     std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0]));
     }
 
@@ -258,16 +357,17 @@ void Target::update(const Armor & armor)
   seen_armor_ids_ |= (1U << static_cast<unsigned>(id));
   update_count_++;
 
-  update_ypda(armor, id);
+  update_ypda(armor, id, obs_yaw_use, convex_ang_var_mult);
 }
 
-void Target::update_ypda(const Armor & armor, int id)
+void Target::update_ypda(
+  const Armor & armor, int id, double obs_yaw_use, double angle_var_mult)
 {
   //观测jacobi
   Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
   // Eigen::VectorXd R_dig{{4e-3, 4e-3, 1, 9e-2}};
   auto center_yaw = std::atan2(armor.xyz_in_world[1], armor.xyz_in_world[0]);
-  auto delta_angle = tools::limit_rad(armor.ypr_in_world[0] - center_yaw);
+  auto delta_angle = tools::limit_rad(obs_yaw_use - center_yaw);
   const double abs_face = std::abs(delta_angle);
   // 保留宽视场方位角 (yaw_var=4e-3) 给 EKF 提供完整弧度约束 w/r；
   // 仅在大斜角 (>28°) 时温和降权俯仰与深度，既抑制轮罩遮挡跳变又不削弱斜板对 w/r 的回拉约束。
@@ -277,18 +377,21 @@ void Target::update_ypda(const Armor & armor, int id)
   double yaw_var = 1.5e-3;
   double pitch_var = 4e-3 * (1.0 + 4.0 * ob_sq);
   double dist_var = (std::log(abs_face + 1.0) + 0.30) * (1.0 + 10.0 * ob_sq) * 2.0;
-  double angle_var = std::log(std::abs(armor.ypd_in_world[2]) + 1.0) / 200.0 + 0.20;
+  double angle_var =
+    (std::log(std::abs(armor.ypd_in_world[2]) + 1.0) / 200.0 + 0.20) * angle_var_mult;
   // 稳定旋转期间：
   // 1) 若 PnP optimize_yaw 发生平面镜像翻转（观测板面角残差 >25°），将角观测方差降权 25x；
   // 2) 对称防护：斜视/缩小框导致的偏远 PnP（obs_d > pred_front_d + 0.30m）强制降权 40x，
   //    彻底消除此前仅降权近缩帧引起的 ekf_d 单向拉远棘轮；正面近距板(|face|<=22°)永不误降权。
   const double pred_angle = tools::limit_rad(ekf_.x[6] + id * 2 * CV_PI / armor_num_);
-  const double angle_res = std::abs(tools::limit_rad(armor.ypr_in_world[0] - pred_angle));
-  const double r_avg = std::clamp(ekf_.x[8] + 0.5 * ekf_.x[9], 0.195, 0.38);
+  const double angle_res = std::abs(tools::limit_rad(obs_yaw_use - pred_angle));
+  const double r_avg = std::clamp(ekf_.x[8] + 0.5 * ekf_.x[9], 0.175, 0.38);
   const double pred_front_d =
     std::max(0.4, std::hypot(ekf_.x[0], ekf_.x[2], ekf_.x[4]) - r_avg);
   if (convergened() && std::abs(ekf_.x[7]) > 0.8) {
-    if (angle_res > 25.0 / 57.3) {
+    if (rev_angle_unlock_rem_ > 0) {
+      rev_angle_unlock_rem_--;
+    } else if (angle_res > 25.0 / 57.3) {
       angle_var *= 25.0;
     }
     if (armor.ypd_in_world[2] > pred_front_d + 0.30) {
@@ -393,8 +496,7 @@ void Target::update_ypda(const Armor & armor, int id)
   };
 
   const Eigen::VectorXd & ypd = armor.ypd_in_world;
-  const Eigen::VectorXd & ypr = armor.ypr_in_world;
-  Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
+  Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], obs_yaw_use}};  //获得观测量
 
   ekf_.update(z, H, R, h, z_subtract);
 
@@ -413,13 +515,13 @@ void Target::update_ypda(const Armor & armor, int id)
     }
   }
 
-  // 物理尺寸限幅：兼顾实车真矩形靶 [0.232, 0.325] (差值 9.3cm) 与错层底盘（27sentry_v2 最小边 0.196m），
-  // 解锁 r_max=0.38、l_clamp=±0.12 防止大长短轴被硬截断。
+  // 物理尺寸限幅：兼顾实车真矩形靶 [0.232, 0.325] (差值 9.3cm) 与内嵌错层底盘（27sentry_v2 短轴 0.196m），
+  // 放宽 r_min=0.175 避免短轴 0.196m 贴边单向偏高，解锁 r_max=0.38、l_clamp=±0.12。
   if (name != ArmorName::outpost && name != ArmorName::base) {
-    ekf_.x[8] = std::clamp(ekf_.x[8], 0.195, 0.38);
+    ekf_.x[8] = std::clamp(ekf_.x[8], 0.175, 0.38);
     ekf_.x[9] = std::clamp(ekf_.x[9], -0.12, 0.12);
     ekf_.x[10] = std::clamp(ekf_.x[10], -0.10, 0.10);
-    if (ekf_.x[8] + ekf_.x[9] < 0.195) ekf_.x[9] = 0.195 - ekf_.x[8];
+    if (ekf_.x[8] + ekf_.x[9] < 0.175) ekf_.x[9] = 0.175 - ekf_.x[8];
     if (ekf_.x[8] + ekf_.x[9] > 0.38) ekf_.x[9] = 0.38 - ekf_.x[8];
   }
 }

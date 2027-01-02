@@ -38,14 +38,14 @@ max_temp_lost_count: 30
 outpost_max_temp_lost_count: 75
 
 #####-----aimer / planner 瞄准偏置参数-----#####
-yaw_offset: 0.45 # degree，round34(3.29m)与round35(3.76m)双距一致标定正心位于原坐标系 -0.30deg，右修 0.30deg -> 0.45deg
-pitch_offset: 0.65 # degree，round34(3.29m 偏低+2.05cm)与round35(3.76m 偏低+2.78cm)双距一致抬高 +0.50deg (+2.9/+3.3cm)
+yaw_offset: 0.70 # degree，round36(v44)多帧连拍标定 t_cap 正心位于 +0.05~+0.10deg（v44 yOff=0.45 落在 -0.156deg 偏右），左补 +0.25deg -> 0.70deg（与 v33 静态零位 0.75deg 差仅 0.05deg）
+pitch_offset: 0.40 # degree，v46 静态 3m 标定与 round38(v47) 240fps 实弹双重验证 0.65deg 偏高 ~1.5cm（0.25deg），下调至 0.40deg 对正白 3 靶心
 camera_muzzle_vertical_offset_m: 0.0 # m，t_camera2gimbal.z(+0.0965m)已在solver中下移至枪口高度，避免重复补偿导致远距偏低
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.000 # s，Real2Sim D6_v44_dly0 验证最优（twin_v37 靶心 94.7%、twin_v41 87.8%）
-low_speed_delay_time: 0.000 # s，消除 v43 实测残余 +0.07deg 规划超前；Real2Sim D6_v44_dly0 对抗均值 +18.9%
+high_speed_delay_time: 0.000 # s，Real2Sim G1_convex_final 验证正反转双对称亚毫米正心（-2.87: +1.0mm / +2.90: -1.0mm）
+low_speed_delay_time: 0.000 # s，round34/35/36 aim-obs 线性回归 R²=0.999（dly=0 时 +0.017deg=1.0mm）
 
 #####-----预测稳定性参数-----#####
 prediction_linear_deadband: 0.05
@@ -91,7 +91,7 @@ pitch_kd: 0
 #####-----planner (TinyMPC)-----#####
 # 结合 URDF 转动惯量 (J_yaw=0.0523 kg*m^2 -> 峰值~22.9 rad/s^2) 与 12-29 实机0.6rad阶跃实测 (26.6 rad/s^2)
 fire_thresh: 0.0085
-max_yaw_acc: 22 # v42/round34 实测 max_yaw_acc=30 触发 yaw_cur 峰值 20430 及 -1.94° 欠冲回弹；对齐 URDF 惯量峰值 ~22.9 rad/s^2
+max_yaw_acc: 26 # 对齐 12-29 实机阶跃实测 (26.6 rad/s^2)，消除 v44(22) 近距高速 (2.1m/-4.3) 切板受限，且在 move_hold 修复后无超调
 Q_yaw: [9e6, 0]
 R_yaw: [1]
 

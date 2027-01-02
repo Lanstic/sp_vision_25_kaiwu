@@ -252,7 +252,7 @@ int main(int argc, char * argv[])
   const double decision_speed_cfg =
     cfg_yaml["decision_speed"] ? cfg_yaml["decision_speed"].as<double>() : 7.0;
   constexpr double TRIGGER_DELAY_S = 0.045; // 开火门限前瞻补偿（round28 实测 0.060s 略偏早，收回到 0.045s 对齐正心）
-  constexpr double ANTI_SPIN_LEAD_S = 0.168; // 超高速反陀螺前瞻对齐实测首弹供弹延迟 (~168ms)
+  constexpr double ANTI_SPIN_LEAD_S = 0.158; // 超高速反陀螺前瞻（扣除枪管长度缩短的飞行时间，配合 +8°±8° 窗口使前沿锁存精准落在 0° 正心）
 
   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
   target_queue.push(std::nullopt);
@@ -402,29 +402,31 @@ int main(int argc, char * argv[])
                                           : std::abs(plan.target_pitch - gs.pitch);
         if (is_anti_spin) {
           // 超高速小陀螺打中心模式 (6.2/5.4 rad/s 迟滞)：Yaw 稳锁旋转中心 + Pitch 同步高低错层
-          // + 168ms 供弹延迟前瞻 + ±10° 相位门限 + 锁存 50ms 单发脉冲 / 145ms 清膛冷却
+          // + 158ms 前瞻 + [0°, +16°] 触发窗（前沿 0° 锁存对正靶心）+ 40ms 单发脉冲 / 165ms 清膛冷却
           hit_yaw_err = center_yaw_err;
           hit_pitch_err = center_pitch_err;
+          const double dir_a = (st_hit[7] >= 0.0) ? 1.0 : -1.0;
           double min_front_rel = 99.0;
           for (const auto & xyza : hit_t.armor_xyza_list()) {
-            const double ar = std::abs(tools::limit_rad(xyza[3] - center_yaw_hit));
+            const double s_rel = tools::limit_rad(xyza[3] - center_yaw_hit) * dir_a;
+            const double ar = std::abs(s_rel - 8.0 / 57.3);
             if (ar < min_front_rel) min_front_rel = ar;
           }
           const bool raw_as_ok = (!latest_blind_locked.load()) &&
-                                 (min_front_rel < 10.0 / 57.3) &&
+                                 (min_front_rel < 8.0 / 57.3) &&
                                  (center_yaw_err < 1.3 / 57.3) &&
                                  (center_pitch_err < 1.2 / 57.3);
           if (as_latch_rem_ms > 0) {
             aim_on_ok = !latest_blind_locked.load();
             as_latch_rem_ms -= 10;
             if (as_latch_rem_ms <= 0) {
-              as_cooldown_until = now_tp + 145ms;
+              as_cooldown_until = now_tp + 165ms;
             }
           } else if (now_tp < as_cooldown_until) {
             aim_on_ok = false;
           } else if (raw_as_ok) {
             aim_on_ok = true;
-            as_latch_rem_ms = 40;
+            as_latch_rem_ms = 30;  // 含本拍共 4 拍 = 40ms 单发脉冲，杜绝第 2 发尾弹打轮
           } else {
             aim_on_ok = false;
           }
@@ -438,13 +440,13 @@ int main(int argc, char * argv[])
             const double plan_center_yaw = std::atan2(st_hit[2], st_hit[0]);
             // 纯进场+正心开火窗（不给离场靶落点，配合 planner 按真实命中角 +20°/26° 早切板）：
             // 1) 首弹延迟 160ms：命中角过 -54° 稳锁即开火，使首弹精准落在 -28°~-15° 纯进场迎面板；
-            // 2) 清膛尾弹 165ms：命中角到 ~-20° 即提前停拨，使末弹刚好落在 -5°~+6° 正心区，0% 离场落点、0% 回扫甩弹。
-            const double leave_imp_deg = (std::abs(w_now) < 3.8) ? 20.0 : 26.0;
+            // 2) 清膛尾弹 165ms：解锁高速尾弹上限至 55°、imp_max 下探至 -30°，消除 4.3~5.6 rad/s 尾弹打轮与回摆误射。
+            const double leave_imp_deg = 26.0;
             const double chute_first_deg = std::abs(w_now) * 0.160 * 57.3;
-            const double chute_tail_deg = std::clamp(std::abs(w_now) * 0.165 * 57.3, 14.0, 38.0);
+            const double chute_tail_deg = std::clamp(std::abs(w_now) * 0.165 * 57.3, 14.0, 55.0);
             const double imp_min_deg = std::clamp(-28.0 - chute_first_deg, -58.0, -28.0);
             const double imp_max_deg = std::min(
-              std::clamp(6.0 - chute_tail_deg, -20.0, 4.0),
+              std::clamp(6.0 - chute_tail_deg, -30.0, 4.0),
               leave_imp_deg - chute_tail_deg);
             const double impact_signed =
               tools::limit_rad(planner.debug_xyza[3] - plan_center_yaw) * dir;
